@@ -267,7 +267,8 @@ inline GlobalMemory EncodeClipboardPng(UINT width, UINT height, UINT stride, con
 using PngEncoder = GlobalMemory (*)(UINT, UINT, UINT, const BYTE*);
 
 inline bool CopySdrToClipboard(HWND owner, UINT width, UINT height, UINT stride,
-                               const BYTE* pixels, std::wstring& error, PngEncoder encodePng = EncodeClipboardPng) {
+                               const BYTE* pixels, std::wstring& error, PngEncoder encodePng = EncodeClipboardPng,
+                               DWORD* publishedSequence = nullptr, DWORD expectedSequence = 0) {
     error.clear();
     try {
         if (!owner || !IsWindow(owner)) throw winrt::hresult_invalid_argument(L"Ventana de portapapeles no válida");
@@ -287,7 +288,15 @@ inline bool CopySdrToClipboard(HWND owner, UINT width, UINT height, UINT stride,
             if (attempt < 39) std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
         if (!opened) { error = L"Otra aplicación mantiene ocupado el portapapeles"; return false; }
-        struct Close { ~Close() { CloseClipboard(); } } close;
+        struct Close {
+            bool active = true;
+            ~Close() { if (active) CloseClipboard(); }
+        } close;
+        // Check under the clipboard lock, including after any contention retries.
+        if (expectedSequence && GetClipboardSequenceNumber() != expectedSequence) {
+            error = L"El portapapeles ha cambiado. Pulsa Copiar para copiar la edición.";
+            return false;
+        }
         if (!EmptyClipboard()) { error = L"No se pudo vaciar el portapapeles"; return false; }
         auto publish = [](UINT format, GlobalMemory& memory) {
             if (!memory || !SetClipboardData(format, memory.get())) return false;
@@ -301,6 +310,13 @@ inline bool CopySdrToClipboard(HWND owner, UINT width, UINT height, UINT stride,
         if (!pngOk || !v5Ok || !dibOk)
             error = L"No se pudieron publicar todos los formatos de imagen";
         if (!pngOk && !v5Ok && !dibOk) { error = L"No se pudo copiar la imagen"; return false; }
+        // Windows may add synthesized formats on CloseClipboard, changing the
+        // sequence. Sample afterwards, then reject a competing owner's copy.
+        if (publishedSequence) {
+            close.active = !CloseClipboard();
+            const DWORD sequence = GetClipboardSequenceNumber();
+            *publishedSequence = !close.active && GetClipboardOwner() == owner ? sequence : 0;
+        }
         return true;
     } catch (const winrt::hresult_error& failure) {
         error = failure.message().c_str();

@@ -19,7 +19,10 @@
 
 #include "resource.h"
 #include "image_output.h"
+#include "tone_mapping.h"
 #include "capture_editor.h"
+#include "print_screen.h"
+#include "capture_notice.h"
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
 
@@ -57,10 +60,11 @@ constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kCaptureDone = WM_APP + 2;
 constexpr UINT kHookCaptureRequested = WM_APP + 3;
 constexpr UINT kPreviewReady = WM_APP + 4;
-constexpr UINT kRegionSelectionFinalize = WM_APP + 50;
-constexpr UINT_PTR kCaptureNotificationTimer = 1;
+constexpr UINT kHookSelectorKey = WM_APP + 5;
+constexpr UINT kSwitchAway = WM_APP + 6;
 constexpr UINT_PTR kRegionTopmostTimer = 2;
-constexpr UINT_PTR kCaptureDelayTimer = 3;
+constexpr UINT_PTR kTrayRetryTimer = 3;
+constexpr UINT_PTR kFirstDelayTimer = 100;
 constexpr UINT kMenuCapture = 100;
 constexpr UINT kMenuOpenFolder = 101;
 constexpr UINT kMenuSettings = 102;
@@ -74,27 +78,41 @@ constexpr UINT kMenuAutoEditor = 109;
 constexpr UINT kMenuCancelDelay = 110;
 constexpr UINT kMenuDelayBase = 120;
 enum class CaptureMode { Region, Window, Monitor, Desktop };
+
+struct CaptureTimings {
+    using Clock = std::chrono::steady_clock;
+    static long long Milliseconds(Clock::time_point from, Clock::time_point to) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
+    }
+    long long acquire = 0, map = 0, convert = 0;
+};
+
 constexpr UINT kSettingsFormat = 200;
 constexpr UINT kSettingsQuality = 201;
 constexpr UINT kSettingsQualityValue = 202;
-constexpr UINT kSettingsSave = 203;
-constexpr UINT kSettingsCancel = 204;
+constexpr UINT kSettingsSave = IDOK;
+constexpr UINT kSettingsCancel = IDCANCEL;
 constexpr UINT kSettingsPrintScreenStatus = 205;
 constexpr UINT kSettingsRecoverPrintScreen = 206;
 constexpr UINT kSettingsPreset = 207;
 constexpr UINT kSettingsSize = 208;
 constexpr UINT kSettingsChroma = 209;
+constexpr UINT kSettingsDelay = 212;
+constexpr UINT kSettingsEditor = 213;
+constexpr UINT kDelayOptions[] = {0, 3, 5, 10};
 constexpr int kHotkeyPrintScreen = 1;
 constexpr int kHotkeyFallback = 2;
 
 struct CaptureResult {
     bool ok = false;
     bool clipboardCopied = false;
+    DWORD clipboardSequence = 0;
     std::filesystem::path sdrPath;
     std::wstring error;
     std::wstring clipboardError;
     float peakLinear = 0.0f;
     float sdrWhiteMultiplier = 1.0f;
+    CaptureTimings timings;
     UINT pixelWidth = 0;
     UINT pixelHeight = 0;
     UINT pixelStride = 0;
@@ -210,9 +228,13 @@ std::filesystem::path OutputRoot() {
 }
 
 std::filesystem::path LogPath() {
+#ifdef NATIVEHDRSHOT_TESTS
+    return std::filesystem::temp_directory_path() / L"NativeHDRShot-tests.log";
+#else
     const auto dir = KnownFolder(FOLDERID_LocalAppData) / kAppName;
     std::filesystem::create_directories(dir);
     return dir / L"NativeHDRShot.log";
+#endif
 }
 
 void Log(const std::wstring& message) {
@@ -396,8 +418,10 @@ CaptureResult CaptureMonitor(HMONITOR monitor, const CaptureSettings& settings,
                              bool deferSave = false, HWND window = nullptr) {
     CaptureResult result;
     try {
+        const auto started = CaptureTimings::Clock::now();
         result.sdrWhiteMultiplier = SdrWhiteLevelMultiplier(monitor);
         auto captured = CaptureTexture(monitor, window);
+        const auto acquired = CaptureTimings::Clock::now();
         ComPtr<ID3D11Device> device;
         captured.staging->GetDevice(&device);
         ComPtr<ID3D11DeviceContext> context;
@@ -410,6 +434,7 @@ CaptureResult CaptureMonitor(HMONITOR monitor, const CaptureSettings& settings,
             ID3D11Resource* resource;
             ~Unmapper() { context->Unmap(resource, 0); }
         } unmapper{context.Get(), captured.staging.Get()};
+        const auto readable = CaptureTimings::Clock::now();
 
         RECT crop{0, 0, static_cast<LONG>(captured.width), static_cast<LONG>(captured.height)};
         if (requestedRegion) {
@@ -423,54 +448,14 @@ CaptureResult CaptureMonitor(HMONITOR monitor, const CaptureSettings& settings,
         if (outputWidth == 0 || outputHeight == 0)
             throw hresult_error(E_INVALIDARG, L"La región seleccionada está vacía");
 
-        const UINT hdrStride = outputWidth * 8;
-        std::vector<BYTE> hdrPixels(static_cast<size_t>(hdrStride) * outputHeight);
-        float peak = 0.0f;
-        for (UINT y = 0; y < outputHeight; ++y) {
-            const auto* source = static_cast<const BYTE*>(mapped.pData) +
-                static_cast<size_t>(mapped.RowPitch) * (y + crop.top) + static_cast<size_t>(crop.left) * 8;
-            auto* destination = hdrPixels.data() + static_cast<size_t>(hdrStride) * y;
-            std::copy_n(source, hdrStride, destination);
-            const auto* halves = reinterpret_cast<const uint16_t*>(destination);
-            for (UINT x = 0; x < outputWidth; ++x) {
-                const float r = std::max(0.0f, HalfToFloat(halves[x * 4 + 0]));
-                const float g = std::max(0.0f, HalfToFloat(halves[x * 4 + 1]));
-                const float b = std::max(0.0f, HalfToFloat(halves[x * 4 + 2]));
-                if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b))
-                    peak = std::max(peak, 0.2126f * r + 0.7152f * g + 0.0722f * b);
-            }
-        }
-        result.peakLinear = peak / result.sdrWhiteMultiplier;
-
         UINT sdrStride = outputWidth * 4;
-        std::vector<BYTE> sdrPixels(static_cast<size_t>(sdrStride) * outputHeight);
-        const bool toneMap = result.peakLinear > 1.01f;
-        // Keep shadows untouched and progressively compress HDR highlights into SDR.
-        constexpr float knee = 0.20f;
-        const float boundedPeak = std::clamp(result.peakLinear, 1.01f, 16.0f);
-        const float denominator = 1.0f - std::exp(-(boundedPeak - knee) / (1.0f - knee));
-        for (UINT y = 0; y < outputHeight; ++y) {
-            const auto* source = reinterpret_cast<const uint16_t*>(hdrPixels.data() + static_cast<size_t>(hdrStride) * y);
-            auto* destination = sdrPixels.data() + static_cast<size_t>(sdrStride) * y;
-            for (UINT x = 0; x < outputWidth; ++x) {
-                float r = std::max(0.0f, HalfToFloat(source[x * 4 + 0])) / result.sdrWhiteMultiplier;
-                float g = std::max(0.0f, HalfToFloat(source[x * 4 + 1])) / result.sdrWhiteMultiplier;
-                float b = std::max(0.0f, HalfToFloat(source[x * 4 + 2])) / result.sdrWhiteMultiplier;
-                const float luminance = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                if (toneMap && luminance > knee) {
-                    const float mappedLuminance = knee + (1.0f - knee) *
-                        (1.0f - std::exp(-(luminance - knee) / (1.0f - knee))) / denominator;
-                    const float scale = mappedLuminance / luminance;
-                    r *= scale;
-                    g *= scale;
-                    b *= scale;
-                }
-                destination[x * 4 + 0] = LinearToSrgbByte(b);
-                destination[x * 4 + 1] = LinearToSrgbByte(g);
-                destination[x * 4 + 2] = LinearToSrgbByte(r);
-                destination[x * 4 + 3] = 255;
-            }
-        }
+        std::vector<BYTE> sdrPixels;
+        result.peakLinear = ConvertScRgbToBgra(
+            {static_cast<const BYTE*>(mapped.pData), static_cast<size_t>(mapped.RowPitch) * captured.height},
+            mapped.RowPitch, crop, result.sdrWhiteMultiplier, sdrPixels);
+        result.timings = {CaptureTimings::Milliseconds(started, acquired),
+                          CaptureTimings::Milliseconds(acquired, readable),
+                          CaptureTimings::Milliseconds(readable, CaptureTimings::Clock::now())};
         if (deferSave) {
             result.pixelWidth = outputWidth;
             result.pixelHeight = outputHeight;
@@ -487,7 +472,8 @@ CaptureResult CaptureMonitor(HMONITOR monitor, const CaptureSettings& settings,
             (BaseFilename() + (settings.format == OutputFormat::Png ? L".png" : L".jpg"));
         SaveSdrFile(result.sdrPath, settings, outputWidth, outputHeight, sdrStride, sdrPixels);
         result.clipboardCopied = CopySdrToClipboard(
-            clipboardOwner, outputWidth, outputHeight, sdrStride, sdrPixels.data(), result.clipboardError);
+            clipboardOwner, outputWidth, outputHeight, sdrStride, sdrPixels.data(), result.clipboardError,
+            EncodeClipboardPng, &result.clipboardSequence);
         result.pixelWidth = outputWidth;
         result.pixelHeight = outputHeight;
         result.pixelStride = sdrStride;
@@ -567,6 +553,8 @@ CaptureResult CaptureVirtualDesktop(const CaptureSettings& settings, HMONITOR re
             }));
         }
 
+        std::wostringstream diagnostics;
+        diagnostics << std::fixed << std::setprecision(2);
         for (size_t monitorIndex = 0; monitorIndex < monitors.size(); ++monitorIndex) {
             const auto& monitor = monitors[monitorIndex];
             CaptureResult part = captures[monitorIndex].get();
@@ -612,6 +600,10 @@ CaptureResult CaptureVirtualDesktop(const CaptureSettings& settings, HMONITOR re
                 }
             }
 
+            diagnostics << L" | M" << monitorIndex + 1 << L" " << part.pixelWidth << L"x" << part.pixelHeight
+                        << L" WGC=" << part.timings.acquire << L" ms map=" << part.timings.map
+                        << L" ms SDR=" << part.timings.convert << L" ms pico=" << part.peakLinear
+                        << L" blanco=" << part.sdrWhiteMultiplier;
             result.peakLinear = std::max(result.peakLinear, part.peakLinear);
             if (monitor.handle == referenceMonitor)
                 result.sdrWhiteMultiplier = part.sdrWhiteMultiplier;
@@ -621,7 +613,7 @@ CaptureResult CaptureVirtualDesktop(const CaptureSettings& settings, HMONITOR re
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - started).count();
         Log(L"Fotograma virtual compuesto con " + std::to_wstring(monitors.size()) +
-            L" monitores en " + std::to_wstring(elapsed) + L" ms");
+            L" monitores en " + std::to_wstring(elapsed) + L" ms" + diagnostics.str());
     } catch (const hresult_error& error) {
         result.error = error.message() + L": " + HResultText(error.code());
     } catch (...) {
@@ -663,7 +655,8 @@ CaptureResult SavePreparedCrop(const CaptureResult& prepared, const RECT& reques
             (BaseFilename() + (settings.format == OutputFormat::Png ? L".png" : L".jpg"));
         SaveSdrFile(result.sdrPath, settings, width, height, stride, pixels);
         result.clipboardCopied = CopySdrToClipboard(
-            clipboardOwner, width, height, stride, pixels.data(), result.clipboardError);
+            clipboardOwner, width, height, stride, pixels.data(), result.clipboardError,
+            EncodeClipboardPng, &result.clipboardSequence);
         result.pixelWidth = width;
         result.pixelHeight = height;
         result.pixelStride = stride;
@@ -756,6 +749,50 @@ struct RegionSelection {
 };
 
 struct WindowTarget { HWND window; RECT bounds; };
+
+// Draw overlays into a private copy. The frame used for saving stays untouched.
+struct SelectorSurface {
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ original = nullptr;
+    BYTE* bits = nullptr;
+    bool attempted = false;
+
+    SelectorSurface() = default;
+    SelectorSurface(const SelectorSurface&) = delete;
+    SelectorSurface& operator=(const SelectorSurface&) = delete;
+    ~SelectorSurface() {
+        if (original) SelectObject(dc, original);
+        if (bitmap) DeleteObject(bitmap);
+        if (dc) DeleteDC(dc);
+    }
+
+    bool Prepare(HDC target, const BITMAPINFO& info, const CaptureResult& frame) {
+        if (attempted) return original != nullptr;
+        attempted = true;
+        dc = CreateCompatibleDC(target);
+        if (!dc) return false;
+        void* data = nullptr;
+        bitmap = CreateDIBSection(target, &info, DIB_RGB_COLORS, &data, nullptr, 0);
+        if (!bitmap || !data) return false;
+        original = SelectObject(dc, bitmap);
+        if (!original) return false;
+        bits = static_cast<BYTE*>(data);
+        std::memcpy(bits, frame.sdrPixels.data(), static_cast<size_t>(frame.pixelStride) * frame.pixelHeight);
+        return true;
+    }
+
+    void Restore(const RECT& bounds, const CaptureResult& frame) const {
+        const RECT image{0, 0, static_cast<LONG>(frame.pixelWidth), static_cast<LONG>(frame.pixelHeight)};
+        RECT area{};
+        if (!IntersectRect(&area, &bounds, &image)) return;
+        for (LONG y = area.top; y < area.bottom; ++y) {
+            const size_t offset = static_cast<size_t>(y) * frame.pixelStride + area.left * 4;
+            std::memcpy(bits + offset, frame.sdrPixels.data() + offset, (area.right - area.left) * 4);
+        }
+    }
+};
+
 struct RegionSelectorState {
     CaptureMode mode = CaptureMode::Region;
     std::vector<WindowTarget> windows;
@@ -767,11 +804,13 @@ struct RegionSelectorState {
     POINT anchor{};
     POINT current{};
     const CaptureResult* preview = nullptr;
+    SelectorSurface surface;
+    bool toolbarHidden = false;
+    bool switchedAway = false;
     bool foregroundRecovered = false;
 };
 
-RegionSelectorState* gActiveRegionState = nullptr;
-HWND gActiveRegionWindow = nullptr;
+std::atomic<HWND> gActiveRegionWindow{nullptr};
 
 RECT NormalizedRect(POINT first, POINT second) {
     return {std::min(first.x, second.x), std::min(first.y, second.y),
@@ -783,11 +822,42 @@ POINT RegionClientPoint(HWND window, POINT screenPoint) {
     return screenPoint;
 }
 
+RECT SizeLabel(POINT point, RECT client) {
+    const LONG x = std::max(0L, point.x + 168 < client.right ? point.x + 16 : point.x - 168);
+    const LONG y = std::max(0L, point.y + 44 < client.bottom ? point.y + 16 : point.y - 44);
+    return {x, y, x + 152, y + 28};
+}
+
+template<typename Visit>
+void SelectorMarks(const RegionSelectorState& state, RECT client, Visit visit) {
+    const auto p = state.current;
+    visit(RECT{p.x - 13, p.y - 13, p.x + 14, p.y + 14});
+    if (state.dragging) visit(SizeLabel(p, client));
+    if (!state.dragging && state.mode == CaptureMode::Region) return;
+    const RECT r = state.dragging ? NormalizedRect(state.anchor, p) : state.hover;
+    visit(RECT{r.left - 4, r.top - 4, r.right + 5, r.top + 5});
+    visit(RECT{r.left - 4, r.bottom - 4, r.right + 5, r.bottom + 5});
+    visit(RECT{r.left - 4, r.top - 4, r.left + 5, r.bottom + 5});
+    visit(RECT{r.right - 4, r.top - 4, r.right + 5, r.bottom + 5});
+}
+
+void UpdateToolbar(HWND hwnd, const RegionSelectorState& state) {
+    for (int id = 500; id <= 504; ++id) {
+        const HWND button = GetDlgItem(hwnd, id);
+        if (button) ShowWindow(button, state.toolbarHidden || state.dragging ? SW_HIDE : SW_SHOWNA);
+    }
+}
+
 bool BringToForeground(HWND window) {
+    if (!IsWindow(window) || IsHungAppWindow(window)) return false;
+    if (GetForegroundWindow() == window || SetForegroundWindow(window)) {
+        if (GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId()) SetFocus(window);
+        return true;
+    }
     const HWND foreground = GetForegroundWindow();
     const DWORD currentThread = GetCurrentThreadId();
     const DWORD foregroundThread = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
-    const bool attached = foregroundThread && foregroundThread != currentThread &&
+    const bool attached = foregroundThread && foregroundThread != currentThread && !IsHungAppWindow(foreground) &&
         AttachThreadInput(currentThread, foregroundThread, TRUE) != FALSE;
 
     ShowWindowAsync(window, SW_SHOW);
@@ -799,51 +869,6 @@ bool BringToForeground(HWND window) {
 
     if (attached) AttachThreadInput(currentThread, foregroundThread, FALSE);
     return GetForegroundWindow() == window;
-}
-
-LRESULT CALLBACK RegionMouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code < 0 || !gActiveRegionState || !IsWindow(gActiveRegionWindow))
-        return CallNextHookEx(nullptr, code, wParam, lParam);
-
-    auto* state = gActiveRegionState;
-    const auto* event = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-    const POINT point = RegionClientPoint(gActiveRegionWindow, event->pt);
-    SetCursor(LoadCursorW(nullptr, IDC_CROSS));
-
-    switch (wParam) {
-    case WM_LBUTTONDOWN:
-        state->dragging = true;
-        state->anchor = point;
-        state->current = point;
-        InvalidateRect(gActiveRegionWindow, nullptr, TRUE);
-        return 1;
-    case WM_MOUSEMOVE:
-        state->current = point;
-        InvalidateRect(gActiveRegionWindow, nullptr, TRUE);
-        // Let Windows update the pointer position; only mouse buttons are consumed.
-        return CallNextHookEx(nullptr, code, wParam, lParam);
-    case WM_LBUTTONUP: {
-        if (!state->dragging) return 1;
-        state->current = point;
-        const RECT selected = NormalizedRect(state->anchor, state->current);
-        if (selected.right - selected.left >= 3 && selected.bottom - selected.top >= 3) {
-            state->accepted = true;
-            state->done = true;
-            PostMessageW(gActiveRegionWindow, kRegionSelectionFinalize, 0, 0);
-        } else {
-            // Ignore an accidental click; keep the selector open for a real drag.
-            state->dragging = false;
-            InvalidateRect(gActiveRegionWindow, nullptr, TRUE);
-        }
-        return 1;
-    }
-    case WM_RBUTTONDOWN:
-        state->done = true;
-        PostMessageW(gActiveRegionWindow, kRegionSelectionFinalize, 0, 0);
-        return 1;
-    default:
-        return CallNextHookEx(nullptr, code, wParam, lParam);
-    }
 }
 
 void UpdateSelectionHover(RegionSelectorState& state, HWND window) {
@@ -869,9 +894,14 @@ void UpdateSelectionHover(RegionSelectorState& state, HWND window) {
     IntersectRect(&state.hover, &screen, &client);
 }
 
+bool IsSelectableStyle(LONG_PTR style) {
+    constexpr LONG_PTR passThrough = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    return !(style & WS_EX_TOOLWINDOW) && (style & passThrough) != passThrough;
+}
+
 BOOL CALLBACK CollectWindowTarget(HWND window, LPARAM data) {
     if (!IsWindowVisible(window) || IsIconic(window) || window == GetShellWindow()) return TRUE;
-    if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    if (!IsSelectableStyle(GetWindowLongPtrW(window, GWL_EXSTYLE))) return TRUE;
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
     RECT bounds{};
@@ -896,6 +926,8 @@ LRESULT CALLBACK RegionSelectorProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         if (LOWORD(wParam) >= 500 && LOWORD(wParam) <= 502) {
             state->mode = static_cast<CaptureMode>(LOWORD(wParam) - 500);
             state->dragging = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            UpdateToolbar(hwnd, *state);
             UpdateSelectionHover(*state, hwnd);
             SetFocus(hwnd);
             InvalidateRect(hwnd, nullptr, TRUE);
@@ -919,28 +951,42 @@ LRESULT CALLBACK RegionSelectorProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         state->anchor = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         state->current = state->anchor;
         SetCapture(hwnd);
+        UpdateToolbar(hwnd, *state);
         InvalidateRect(hwnd, nullptr, TRUE);
         return 0;
-    case WM_MOUSEMOVE:
+    case WM_MOUSEMOVE: {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const auto invalidate = [hwnd](const RECT& rect) { InvalidateRect(hwnd, &rect, FALSE); };
+        SelectorMarks(*state, client, invalidate);
         state->current = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (state->mode != CaptureMode::Region) UpdateSelectionHover(*state, hwnd);
-        InvalidateRect(hwnd, nullptr, TRUE);
+        SelectorMarks(*state, client, invalidate);
         return 0;
+    }
     case WM_LBUTTONUP: {
         if (!state->dragging) return 0;
         state->current = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         const RECT selected = NormalizedRect(state->anchor, state->current);
+        state->dragging = false;
         ReleaseCapture();
         if (selected.right - selected.left >= 3 && selected.bottom - selected.top >= 3) {
             state->accepted = true;
             state->done = true;
             DestroyWindow(hwnd);
         } else {
-            state->dragging = false;
+            UpdateToolbar(hwnd, *state);
             InvalidateRect(hwnd, nullptr, TRUE);
         }
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        if (state->dragging) {
+            state->dragging = false;
+            UpdateToolbar(hwnd, *state);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
     case WM_RBUTTONDOWN:
         state->done = true;
         DestroyWindow(hwnd);
@@ -948,6 +994,9 @@ LRESULT CALLBACK RegionSelectorProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     case WM_KEYDOWN:
         if (wParam == 'R' || wParam == 'V' || wParam == 'P') {
             SendMessageW(hwnd, WM_COMMAND, wParam == 'R' ? 500 : wParam == 'V' ? 501 : 502, 0);
+        } else if (wParam == VK_SPACE && !(lParam & (1LL << 30))) {
+            state->toolbarHidden = !state->toolbarHidden;
+            UpdateToolbar(hwnd, *state);
         } else if (wParam == VK_ESCAPE) {
             state->done = true;
             DestroyWindow(hwnd);
@@ -975,9 +1024,12 @@ LRESULT CALLBACK RegionSelectorProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             }
         }
         return 0;
-    case WM_MOUSEACTIVATE:
-        return state->preview ? MA_ACTIVATE : MA_NOACTIVATE;
-    case kRegionSelectionFinalize:
+    case WM_ACTIVATEAPP:
+        if (wParam || !(GetAsyncKeyState(VK_MENU) & 0x8000)) break;
+        [[fallthrough]];
+    case kSwitchAway:
+        state->switchedAway = true;
+        state->done = true;
         DestroyWindow(hwnd);
         return 0;
     case WM_SETCURSOR:
@@ -987,7 +1039,8 @@ LRESULT CALLBACK RegionSelectorProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         return TRUE;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(hwnd, &paint);
+        HDC target = BeginPaint(hwnd, &paint);
+        HDC dc = target;
         RECT client{};
         GetClientRect(hwnd, &client);
         if (state->preview && !state->preview->sdrPixels.empty()) {
@@ -998,14 +1051,15 @@ LRESULT CALLBACK RegionSelectorProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             bitmap.bmiHeader.biPlanes = 1;
             bitmap.bmiHeader.biBitCount = 32;
             bitmap.bmiHeader.biCompression = BI_RGB;
-            StretchDIBits(dc, 0, 0, client.right, client.bottom,
-                          0, 0, state->preview->pixelWidth, state->preview->pixelHeight,
-                          state->preview->sdrPixels.data(), &bitmap, DIB_RGB_COLORS, SRCCOPY);
-        } else {
-            constexpr COLORREF transparentKey = RGB(1, 2, 3);
-            HBRUSH transparentBrush = CreateSolidBrush(transparentKey);
-            FillRect(dc, &client, transparentBrush);
-            DeleteObject(transparentBrush);
+            if (client.right == bitmap.bmiHeader.biWidth && client.bottom == -bitmap.bmiHeader.biHeight &&
+                state->preview->pixelStride == state->preview->pixelWidth * 4 &&
+                state->surface.Prepare(target, bitmap, *state->preview)) {
+                dc = state->surface.dc;
+            } else {
+                StretchDIBits(dc, 0, 0, client.right, client.bottom,
+                              0, 0, state->preview->pixelWidth, state->preview->pixelHeight,
+                              state->preview->sdrPixels.data(), &bitmap, DIB_RGB_COLORS, SRCCOPY);
+            }
         }
 
         if (state->dragging || state->mode != CaptureMode::Region) {
@@ -1040,10 +1094,27 @@ LRESULT CALLBACK RegionSelectorProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         LineTo(dc, state->current.x, state->current.y + 11);
         SelectObject(dc, oldPen);
         DeleteObject(cross);
+        if (state->dragging) {
+            const RECT selected = NormalizedRect(state->anchor, state->current);
+            RECT label = SizeLabel(state->current, client);
+            wchar_t dimensions[48]{};
+            swprintf_s(dimensions, L"%ld × %ld px", selected.right - selected.left, selected.bottom - selected.top);
+            FillRect(dc, &label, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+            SetTextColor(dc, RGB(255, 255, 255));
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, dimensions, -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        if (dc != target) {
+            const RECT& r = paint.rcPaint;
+            BitBlt(target, r.left, r.top, r.right - r.left, r.bottom - r.top, dc, r.left, r.top, SRCCOPY);
+            GdiFlush();
+            SelectorMarks(*state, client, [&](const RECT& rect) { state->surface.Restore(rect, *state->preview); });
+        }
         EndPaint(hwnd, &paint);
         return 0;
     }
     case WM_DESTROY:
+        if (gActiveRegionWindow.load() == hwnd) gActiveRegionWindow.store(nullptr);
         KillTimer(hwnd, kRegionTopmostTimer);
         state->done = true;
         return 0;
@@ -1051,16 +1122,13 @@ LRESULT CALLBACK RegionSelectorProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
-RegionSelection SelectRegion(HMONITOR monitor, const CaptureResult* preview = nullptr, CaptureMode mode = CaptureMode::Region) {
+RegionSelection SelectRegion(HMONITOR monitor, const CaptureResult& preview, CaptureMode mode) {
     RegionSelection selection;
     selection.monitor = monitor;
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(monitor, &info)) return selection;
-    RECT selectorBounds = info.rcMonitor;
-    if (preview && preview->captureBounds.right > preview->captureBounds.left &&
-        preview->captureBounds.bottom > preview->captureBounds.top) {
-        selectorBounds = preview->captureBounds;
-    }
+    const RECT selectorBounds = preview.captureBounds;
+    if (IsRectEmpty(&selectorBounds) || preview.sdrPixels.empty()) return selection;
 
     static bool classRegistered = false;
     if (!classRegistered) {
@@ -1074,13 +1142,12 @@ RegionSelection SelectRegion(HMONITOR monitor, const CaptureResult* preview = nu
     if (!classRegistered) return selection;
 
     RegionSelectorState state;
-    state.preview = preview;
+    state.preview = &preview;
     state.mode = mode;
     EnumWindows(CollectWindowTarget, reinterpret_cast<LPARAM>(&state.windows));
     const int width = selectorBounds.right - selectorBounds.left;
     const int height = selectorBounds.bottom - selectorBounds.top;
-    const DWORD selectorExStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
-        (preview ? 0 : WS_EX_NOACTIVATE | WS_EX_LAYERED);
+    const DWORD selectorExStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
     HWND selector = CreateWindowExW(
         selectorExStyle,
         L"NativeHDRShot.RegionSelector", L"Seleccionar captura", WS_POPUP | WS_CLIPCHILDREN,
@@ -1112,41 +1179,20 @@ RegionSelection SelectRegion(HMONITOR monitor, const CaptureResult* preview = nu
 
     const HWND previousForeground = GetForegroundWindow();
     bool minimizedPreviousWindow = false;
-    gActiveRegionState = &state;
-    gActiveRegionWindow = selector;
-    HHOOK mouseHook = nullptr;
-    if (!preview) {
-        mouseHook = SetWindowsHookExW(
-            WH_MOUSE_LL, RegionMouseHookProc, GetModuleHandleW(nullptr), 0);
-        Log(mouseHook ? L"Selector: hook de ratón activo, ventana original en primer plano" :
-                        L"AVISO selector: no se pudo instalar el hook de ratón; se usa la entrada de ventana");
-    }
-
-    UINT showFlags = SWP_SHOWWINDOW | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
-    if (preview || !mouseHook) {
-        const LONG_PTR exStyle = GetWindowLongPtrW(selector, GWL_EXSTYLE);
-        SetWindowLongPtrW(selector, GWL_EXSTYLE, exStyle & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
-        showFlags = SWP_SHOWWINDOW | SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
-    }
-
-    if (!preview) SetLayeredWindowAttributes(selector, RGB(1, 2, 3), 255, LWA_COLORKEY);
+    gActiveRegionWindow.store(selector);
     SetWindowPos(selector, HWND_TOPMOST, selectorBounds.left, selectorBounds.top, width, height,
-                 showFlags);
-    if (preview || !mouseHook) {
-        bool foregroundAcquired = BringToForeground(selector);
-        if (preview && !foregroundAcquired && IsWindow(previousForeground) &&
-            previousForeground != selector) {
-            minimizedPreviousWindow = ShowWindowAsync(previousForeground, SW_MINIMIZE) != FALSE;
-            foregroundAcquired = BringToForeground(selector);
-        }
-        if (preview) {
-            Log(foregroundAcquired
-                ? (minimizedPreviousWindow
-                    ? L"Selector congelado activo; se restaurará la ventana anterior"
-                    : L"Selector congelado activo en primer plano")
-                : L"AVISO selector: Windows no concedió el primer plano");
-        }
+                 SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+    bool foregroundAcquired = BringToForeground(selector);
+    if (!foregroundAcquired && IsWindow(previousForeground) && previousForeground != selector &&
+        !IsHungAppWindow(previousForeground)) {
+        minimizedPreviousWindow = ShowWindowAsync(previousForeground, SW_MINIMIZE) != FALSE;
+        foregroundAcquired = BringToForeground(selector);
     }
+    Log(foregroundAcquired
+        ? (minimizedPreviousWindow
+            ? L"Selector congelado activo. Se restaurará la ventana anterior"
+            : L"Selector congelado activo en primer plano")
+        : L"AVISO selector: Windows no concedió el primer plano");
     SetTimer(selector, kRegionTopmostTimer, 100, nullptr);
 
     MSG message{};
@@ -1155,168 +1201,34 @@ RegionSelection SelectRegion(HMONITOR monitor, const CaptureResult* preview = nu
         DispatchMessageW(&message);
     }
     if (!state.done && message.message == WM_QUIT) PostQuitMessage(static_cast<int>(message.wParam));
-    if (mouseHook) UnhookWindowsHookEx(mouseHook);
-    gActiveRegionState = nullptr;
-    gActiveRegionWindow = nullptr;
+    gActiveRegionWindow.store(nullptr);
     if (IsWindow(selector)) DestroyWindow(selector);
-    if (preview && IsWindow(previousForeground)) {
+    if (!state.switchedAway && IsWindow(previousForeground)) {
         if (minimizedPreviousWindow || IsIconic(previousForeground))
             ShowWindowAsync(previousForeground, SW_RESTORE);
         BringToForeground(previousForeground);
     }
-    if (restoreClip) ClipCursor(&previousClip);
+    if (restoreClip && !state.switchedAway) ClipCursor(&previousClip);
     // The frozen preview can take focus safely because the source frame already exists.
     if (state.accepted) {
         selection.accepted = true;
         selection.window = state.mode == CaptureMode::Window ? state.selectedWindow : nullptr;
         selection.region = NormalizedRect(state.anchor, state.current);
-        if (preview && width > 0 && height > 0) {
-            selection.region.left = MulDiv(selection.region.left, preview->pixelWidth, width);
-            selection.region.top = MulDiv(selection.region.top, preview->pixelHeight, height);
-            selection.region.right = MulDiv(selection.region.right, preview->pixelWidth, width);
-            selection.region.bottom = MulDiv(selection.region.bottom, preview->pixelHeight, height);
-        }
+        selection.region.left = MulDiv(selection.region.left, preview.pixelWidth, width);
+        selection.region.top = MulDiv(selection.region.top, preview.pixelHeight, height);
+        selection.region.right = MulDiv(selection.region.right, preview.pixelWidth, width);
+        selection.region.bottom = MulDiv(selection.region.bottom, preview.pixelHeight, height);
     }
     return selection;
 }
 
-struct CaptureNotificationState {
-    bool clipboardCopied = false;
-};
-
-LRESULT CALLBACK CaptureNotificationProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    auto* state = reinterpret_cast<CaptureNotificationState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (message == WM_NCCREATE) {
-        const auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        state = static_cast<CaptureNotificationState*>(create->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
-    }
-
-    switch (message) {
-    case WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE;
-    case WM_NCHITTEST:
-        return HTTRANSPARENT;
-    case WM_TIMER:
-        if (wParam == kCaptureNotificationTimer) DestroyWindow(hwnd);
-        return 0;
-    case WM_PAINT: {
-        PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(hwnd, &paint);
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        const UINT dpi = GetDpiForWindow(hwnd);
-
-        HBRUSH background = CreateSolidBrush(RGB(28, 31, 36));
-        FillRect(dc, &client, background);
-        DeleteObject(background);
-
-        const int accentWidth = MulDiv(5, dpi, 96);
-        RECT accent{0, 0, accentWidth, client.bottom};
-        HBRUSH accentBrush = CreateSolidBrush(RGB(54, 201, 124));
-        FillRect(dc, &accent, accentBrush);
-
-        const int iconX = MulDiv(32, dpi, 96);
-        const int iconY = client.bottom / 2;
-        const int iconRadius = MulDiv(14, dpi, 96);
-        HGDIOBJ oldBrush = SelectObject(dc, accentBrush);
-        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        Ellipse(dc, iconX - iconRadius, iconY - iconRadius,
-                iconX + iconRadius, iconY + iconRadius);
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-        DeleteObject(accentBrush);
-
-        HPEN checkPen = CreatePen(PS_SOLID, std::max(2, MulDiv(2, dpi, 96)), RGB(255, 255, 255));
-        oldPen = SelectObject(dc, checkPen);
-        MoveToEx(dc, iconX - MulDiv(7, dpi, 96), iconY, nullptr);
-        LineTo(dc, iconX - MulDiv(2, dpi, 96), iconY + MulDiv(5, dpi, 96));
-        LineTo(dc, iconX + MulDiv(8, dpi, 96), iconY - MulDiv(6, dpi, 96));
-        SelectObject(dc, oldPen);
-        DeleteObject(checkPen);
-
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(255, 255, 255));
-        HFONT titleFont = CreateFontW(-MulDiv(16, dpi, 96), 0, 0, 0, FW_SEMIBOLD,
-                                     FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                     DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        HFONT detailFont = CreateFontW(-MulDiv(12, dpi, 96), 0, 0, 0, FW_NORMAL,
-                                      FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                      DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        const int textLeft = MulDiv(58, dpi, 96);
-        RECT titleRect{textLeft, MulDiv(13, dpi, 96), client.right - MulDiv(12, dpi, 96), client.bottom};
-        HGDIOBJ oldFont = SelectObject(dc, titleFont);
-        DrawTextW(dc, L"Captura creada", -1, &titleRect, DT_SINGLELINE | DT_NOPREFIX);
-
-        SetTextColor(dc, RGB(197, 203, 211));
-        RECT detailRect{textLeft, MulDiv(39, dpi, 96), client.right - MulDiv(12, dpi, 96), client.bottom};
-        SelectObject(dc, detailFont);
-        const wchar_t* detail = state && state->clipboardCopied
-            ? L"Guardada y copiada al portapapeles"
-            : L"Guardada; portapapeles no disponible";
-        DrawTextW(dc, detail, -1, &detailRect, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        SelectObject(dc, oldFont);
-        DeleteObject(titleFont);
-        DeleteObject(detailFont);
-        EndPaint(hwnd, &paint);
-        return 0;
-    }
-    case WM_NCDESTROY:
-        KillTimer(hwnd, kCaptureNotificationTimer);
-        delete state;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, message, wParam, lParam);
-}
-
-void ShowCaptureNotification(HMONITOR monitor, bool clipboardCopied) {
-    static bool classRegistered = false;
-    if (!classRegistered) {
-        WNDCLASSEXW wc{sizeof(wc)};
-        wc.lpfnWndProc = CaptureNotificationProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"NativeHDRShot.CaptureNotification";
-        classRegistered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
-    }
-    if (!classRegistered) return;
-
-    MONITORINFO info{sizeof(info)};
-    if (!monitor || !GetMonitorInfoW(monitor, &info)) {
-        monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
-        if (!GetMonitorInfoW(monitor, &info)) return;
-    }
-
-    auto* state = new CaptureNotificationState{clipboardCopied};
-    HWND notification = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-        L"NativeHDRShot.CaptureNotification", L"Captura creada", WS_POPUP,
-        0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), state);
-    if (!notification) {
-        delete state;
-        return;
-    }
-
-    const UINT dpi = GetDpiForWindow(notification);
-    const int width = MulDiv(330, dpi, 96);
-    const int height = MulDiv(72, dpi, 96);
-    const int margin = MulDiv(18, dpi, 96);
-    const int x = info.rcWork.right - width - margin;
-    const int y = info.rcWork.top + margin;
-    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1,
-                                     MulDiv(14, dpi, 96), MulDiv(14, dpi, 96));
-    if (!SetWindowRgn(notification, region, FALSE)) DeleteObject(region);
-    SetLayeredWindowAttributes(notification, 0, 242, LWA_ALPHA);
-    SetWindowPos(notification, HWND_TOPMOST, x, y, width, height,
-                 SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    SetTimer(notification, kCaptureNotificationTimer, 2200, nullptr);
-}
-
 class App {
 public:
-    ~App() { if (captureWorker_.joinable()) captureWorker_.join(); }
+    explicit App(CaptureSettings settings = LoadSettings()) : settings_(settings) {}
+    ~App() {
+        keyboardHook_.Stop();
+        if (captureWorker_.joinable()) captureWorker_.join();
+    }
     int Run(HINSTANCE instance) {
         instance_ = instance;
         appIcon_ = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
@@ -1331,9 +1243,11 @@ public:
         wc.hIcon = appIcon_;
         wc.hIconSm = appIcon_;
         check_bool(RegisterClassExW(&wc));
-        hwnd_ = CreateWindowExW(0, kWindowClass, kAppName, 0, 0, 0, 0, 0,
-                                HWND_MESSAGE, nullptr, instance, this);
+        // A message-only window would miss the Explorer broadcast.
+        hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kWindowClass, kAppName, WS_POPUP, 0, 0, 0, 0,
+                                nullptr, nullptr, instance, this);
         check_bool(hwnd_ != nullptr);
+        if (taskbarCreated_) ChangeWindowMessageFilterEx(hwnd_, taskbarCreated_, MSGFLT_ALLOW, nullptr);
         AddTrayIcon();
 
         fallbackRegistered_ = RegisterHotKey(hwnd_, kHotkeyFallback,
@@ -1358,11 +1272,36 @@ public:
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        RemoveTrayIcon();
         return static_cast<int>(message.wParam);
     }
 
 private:
+    friend struct AppTests;
+
+    bool ApplySettings(const CaptureSettings& updated, HWND owner = nullptr) {
+        try {
+            saveSettings_(updated);
+            settings_ = updated;
+            return true;
+        } catch (const hresult_error& error) {
+            Log(std::wstring(L"ERROR guardando preferencias: ") + error.message().c_str());
+            MessageBoxW(owner, error.message().c_str(), L"No se pudo guardar la configuración", MB_OK | MB_ICONERROR);
+        } catch (...) {
+            MessageBoxW(owner, L"No se pudo guardar la configuración.", kAppName, MB_OK | MB_ICONERROR);
+        }
+        return false;
+    }
+
+    void OpenFolder() {
+        try {
+            const auto path = OutputRoot();
+            std::filesystem::create_directories(path);
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32)
+                return;
+        } catch (...) {}
+        Notify(L"No se pudo abrir la carpeta", L"Comprueba que la carpeta Imágenes esté disponible y tengas acceso.", NIIF_ERROR);
+    }
+
     static CaptureSettings ReadQualityControls(HWND window) {
         CaptureSettings settings;
         settings.format = SendMessageW(GetDlgItem(window, kSettingsFormat), CB_GETCURSEL, 0, 0) == 1
@@ -1372,7 +1311,16 @@ private:
         const auto sizeIndex = SendMessageW(GetDlgItem(window, kSettingsSize), CB_GETCURSEL, 0, 0);
         if (sizeIndex >= 0 && sizeIndex < static_cast<LRESULT>(std::size(kSizeLimits)))
             settings.maxDimension = kSizeLimits[sizeIndex];
+        const auto delay = SendDlgItemMessageW(window, kSettingsDelay, CB_GETCURSEL, 0, 0);
+        if (delay >= 0 && delay < static_cast<LRESULT>(std::size(kDelayOptions)))
+            settings.delaySeconds = kDelayOptions[delay];
+        settings.openEditor = IsDlgButtonChecked(window, kSettingsEditor) == BST_CHECKED;
         return settings;
+    }
+
+    static void SetDelayControl(HWND window, UINT seconds) {
+        const auto pos = std::find(std::begin(kDelayOptions), std::end(kDelayOptions), seconds);
+        SendDlgItemMessageW(window, kSettingsDelay, CB_SETCURSEL, pos - std::begin(kDelayOptions), 0);
     }
 
     static void SetQualityControls(HWND window, const CaptureSettings& settings) {
@@ -1392,7 +1340,8 @@ private:
         const bool jpeg = SendMessageW(format, CB_GETCURSEL, 0, 0) == 1;
         EnableWindow(slider, jpeg);
         EnableWindow(GetDlgItem(window, kSettingsChroma), jpeg);
-        SendMessageW(GetDlgItem(window, kSettingsPreset), CB_SETCURSEL, MatchingPreset(ReadQualityControls(window)), 0);
+        const auto controls = ReadQualityControls(window);
+        SendMessageW(GetDlgItem(window, kSettingsPreset), CB_SETCURSEL, MatchingPreset(controls), 0);
         const int quality = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
         std::wstring label = jpeg ? std::to_wstring(quality) + L" %" : L"Sin pérdida";
         SetWindowTextW(value, label.c_str());
@@ -1458,16 +1407,24 @@ private:
             for (PCWSTR name : {L"Original — todos los píxeles", L"1280 px", L"1920 px", L"2560 px", L"3840 px"})
                 SendMessageW(size, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
             SetQualityControls(window, self->settings_);
-            createControl(L"STATIC", L"El límite de tamaño se aplica al archivo y al pegar. No amplía recortes pequeños. JPEG al 100 % sigue teniendo pérdida.",
-                          0, 24, 232, 506, 46, 0);
-            createControl(L"STATIC", L"Impr Pant", 0, 24, 288, 125, 24, 0);
-            createControl(L"STATIC", L"", SS_LEFT, 165, 288, 365, 24, kSettingsPrintScreenStatus);
+            createControl(L"STATIC", L"El tamaño afecta al archivo y al portapapeles.", 0, 24, 230, 506, 24, 0);
+            createControl(L"STATIC", L"Retardo", 0, 24, 270, 125, 24, 0);
+            HWND delay = createControl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP,
+                                       165, 266, 142, 175, kSettingsDelay);
+            for (PCWSTR name : {L"Sin retardo", L"3 segundos", L"5 segundos", L"10 segundos"})
+                SendMessageW(delay, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+            SetDelayControl(window, self->settings_.delaySeconds);
+            createControl(L"BUTTON", L"Abrir editor al capturar", BS_AUTOCHECKBOX | WS_TABSTOP,
+                          326, 264, 205, 30, kSettingsEditor);
+            CheckDlgButton(window, kSettingsEditor, self->settings_.openEditor ? BST_CHECKED : BST_UNCHECKED);
+            createControl(L"STATIC", L"Impr Pant", 0, 24, 317, 125, 24, 0);
+            createControl(L"STATIC", L"", SS_LEFT, 165, 317, 365, 24, kSettingsPrintScreenStatus);
             createControl(L"BUTTON", L"Recuperar Impr Pant", BS_PUSHBUTTON | WS_TABSTOP,
-                          165, 317, 365, 32, kSettingsRecoverPrintScreen);
+                          165, 346, 365, 32, kSettingsRecoverPrintScreen);
             createControl(L"BUTTON", L"Guardar", BS_DEFPUSHBUTTON | WS_TABSTOP,
-                          348, 370, 86, 32, kSettingsSave);
+                          348, 399, 86, 32, kSettingsSave);
             createControl(L"BUTTON", L"Cancelar", BS_PUSHBUTTON | WS_TABSTOP,
-                          444, 370, 86, 32, kSettingsCancel);
+                          444, 399, 86, 32, kSettingsCancel);
             UpdateSettingsControls(window);
             return 0;
         }
@@ -1484,20 +1441,7 @@ private:
                 UpdateSettingsControls(window);
             } else if (LOWORD(wParam) == kSettingsSave) {
                 CaptureSettings updated = ReadQualityControls(window);
-                updated.openEditor = self->settings_.openEditor;
-                updated.delaySeconds = self->settings_.delaySeconds;
-                try {
-                    SaveSettings(updated);
-                    self->settings_ = updated;
-                    self->Notify(L"Configuración guardada",
-                        updated.format == OutputFormat::Png
-                            ? L"Las capturas se guardarán como PNG sin pérdida."
-                            : (L"Las capturas se guardarán como JPEG al " +
-                               std::to_wstring(updated.jpegQuality) + L" %."), NIIF_INFO);
-                    DestroyWindow(window);
-                } catch (const hresult_error& error) {
-                    MessageBoxW(window, error.message().c_str(), kAppName, MB_OK | MB_ICONERROR);
-                }
+                if (self->ApplySettings(updated, window)) DestroyWindow(window);
             } else if (LOWORD(wParam) == kSettingsCancel) {
                 DestroyWindow(window);
             }
@@ -1556,7 +1500,8 @@ private:
     }
 
     LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
-        if (message == taskbarCreated_) {
+        if (taskbarCreated_ && message == taskbarCreated_) {
+            trayRetryMs_ = 1000;
             AddTrayIcon();
             return 0;
         }
@@ -1564,69 +1509,74 @@ private:
         case kHookCaptureRequested:
             StartCapture();
             return 0;
-        case WM_HOTKEY:
-            if (static_cast<int>(wParam) == kHotkeyPrintScreen && keyboardHook_) {
-                UnhookWindowsHookEx(keyboardHook_);
-                keyboardHook_ = nullptr;
-                printScreenKeyDown_ = false;
-                Log(L"AVISO: el hook de Impr Pant dejó de interceptar; se mantiene la reserva del atajo");
-                UpdateTrayStatus();
-                Notify(L"Impr Pant sin protección",
-                       L"La captura funciona mediante reserva, pero Windows podría adelantarse. Usa «Recuperar Impr Pant».",
-                       NIIF_WARNING);
-                UpdateSettingsControls(settingsWindow_);
+        case kHookSelectorKey: {
+            // Validate on the UI thread in case the selector closed while the key was queued.
+            const HWND selector = reinterpret_cast<HWND>(lParam);
+            if (selector && selector == gActiveRegionWindow.load()) {
+                if (wParam == VK_TAB) SendMessageW(selector, kSwitchAway, 0, 0);
+                else if (wParam == VK_ESCAPE || wParam == VK_RETURN) SendMessageW(selector, WM_KEYDOWN, wParam, 0);
             }
+            return 0;
+        }
+        case WM_HOTKEY:
+            if (wParam == kHotkeyPrintScreen) {
+                const bool wasInstalled = HasPrintScreenControl();
+                Log(L"Impr Pant recibido por la reserva. Se intentará renovar el hook.");
+                if (!RecoverPrintScreenControl(false) && wasInstalled)
+                    Notify(L"Impr Pant sin protección",
+                           L"La captura sigue disponible mediante la reserva. Puedes recuperar Impr Pant en Configuración.",
+                           NIIF_WARNING);
+            } else if (wParam != kHotkeyFallback) return 0;
             StartCapture();
             return 0;
         case WM_COMMAND:
             if (LOWORD(wParam) == kMenuCapture || LOWORD(wParam) == kMenuWindow ||
                 LOWORD(wParam) == kMenuMonitor || LOWORD(wParam) == kMenuDesktop) {
-                if (!captureActive_) {
-                    captureMode_ = LOWORD(wParam) == kMenuWindow ? CaptureMode::Window :
-                        LOWORD(wParam) == kMenuMonitor ? CaptureMode::Monitor :
-                        LOWORD(wParam) == kMenuDesktop ? CaptureMode::Desktop : CaptureMode::Region;
-                }
-                StartCapture();
+                StartCapture(LOWORD(wParam) == kMenuWindow ? CaptureMode::Window :
+                             LOWORD(wParam) == kMenuMonitor ? CaptureMode::Monitor :
+                             LOWORD(wParam) == kMenuDesktop ? CaptureMode::Desktop : CaptureMode::Region);
             } else if (LOWORD(wParam) >= kMenuDelayBase && LOWORD(wParam) <= kMenuDelayBase + 10) {
-                settings_.delaySeconds = LOWORD(wParam) - kMenuDelayBase;
-                SaveSettings(settings_);
+                auto updated = settings_;
+                updated.delaySeconds = LOWORD(wParam) - kMenuDelayBase;
+                if (std::find(std::begin(kDelayOptions), std::end(kDelayOptions), updated.delaySeconds) != std::end(kDelayOptions) &&
+                    ApplySettings(updated) && settingsWindow_) SetDelayControl(settingsWindow_, settings_.delaySeconds);
             } else if (LOWORD(wParam) == kMenuAutoEditor) {
-                settings_.openEditor = !settings_.openEditor;
-                SaveSettings(settings_);
+                auto updated = settings_;
+                updated.openEditor = !updated.openEditor;
+                if (ApplySettings(updated) && settingsWindow_)
+                    CheckDlgButton(settingsWindow_, kSettingsEditor, settings_.openEditor ? BST_CHECKED : BST_UNCHECKED);
             } else if (LOWORD(wParam) == kMenuEditor) OpenLastEditor();
-            else if (LOWORD(wParam) == kMenuCancelDelay && delayPending_) {
-                KillTimer(hwnd_, kCaptureDelayTimer);
-                delayPending_ = false;
-                captureActive_ = false;
-            }
-            else if (LOWORD(wParam) == kMenuOpenFolder) {
-                const auto path = OutputRoot();
-                std::filesystem::create_directories(path);
-                ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            } else if (LOWORD(wParam) == kMenuSettings) {
+            else if (LOWORD(wParam) == kMenuCancelDelay) CancelDelay();
+            else if (LOWORD(wParam) == kMenuOpenFolder) OpenFolder();
+            else if (LOWORD(wParam) == kMenuSettings) {
                 ShowSettings();
             } else if (LOWORD(wParam) == kMenuRecoverPrintScreen) {
                 RecoverPrintScreenControl(true);
             } else if (LOWORD(wParam) == kMenuExit) {
-                if (captureActive_ && !delayPending_) {
-                    Notify(L"Captura en curso", L"Termina o cancela la captura antes de salir.", NIIF_INFO);
-                    return 0;
-                }
-                if (editorWindow_ && IsWindow(editorWindow_)) {
-                    SendMessageW(editorWindow_, WM_CLOSE, 0, 0);
-                    if (IsWindow(editorWindow_)) return 0;
-                }
-                DestroyWindow(hwnd_);
+                SendMessageW(hwnd_, WM_CLOSE, 0, 0);
             }
+            return 0;
+        case WM_CLOSE:
+            CancelDelay();
+            if (captureActive_) {
+                Notify(L"Captura en curso", L"Termina o cancela la captura antes de salir.", NIIF_INFO);
+                return 0;
+            }
+            if (editorWindow_ && IsWindow(editorWindow_)) {
+                SendMessageW(editorWindow_, WM_CLOSE, 0, 0);
+                if (IsWindow(editorWindow_) || captureActive_) return 0;
+            }
+            if (settingsWindow_) DestroyWindow(settingsWindow_);
+            DestroyWindow(hwnd_);
             return 0;
         case kTrayMessage:
             if (LOWORD(lParam) == WM_LBUTTONDBLCLK) StartCapture();
             else if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) ShowTrayMenu();
             return 0;
         case WM_TIMER:
-            if (wParam == kCaptureDelayTimer) {
-                KillTimer(hwnd_, kCaptureDelayTimer);
-                delayPending_ = false;
+            if (wParam == kTrayRetryTimer && trayRetryPending_) {
+                AddTrayIcon();
+            } else if (TakeDelay(wParam)) {
                 StartCaptureNow();
             }
             return 0;
@@ -1636,7 +1586,7 @@ private:
             if (!prepared->ok) {
                 captureActive_ = false;
                 Log(L"ERROR preparando selector: " + prepared->error);
-                Notify(L"No se pudo capturar", prepared->error, NIIF_ERROR);
+                ShowCaptureError(prepared->error);
                 return 0;
             }
 
@@ -1645,7 +1595,7 @@ private:
             if (captureMode_ == CaptureMode::Desktop) {
                 selection.accepted = true;
                 selection.region = {0, 0, static_cast<LONG>(prepared->pixelWidth), static_cast<LONG>(prepared->pixelHeight)};
-            } else selection = SelectRegion(previewMonitor_, prepared.get(), captureMode_);
+            } else selection = SelectRegion(previewMonitor_, *prepared, captureMode_);
             if (!selection.accepted) {
                 captureActive_ = false;
                 Log(L"Selección cancelada");
@@ -1677,21 +1627,29 @@ private:
                             << (result->clipboardCopied ? L" · copiada al portapapeles" : L" · sin portapapeles");
                 Log(messageText.str());
                 if (!result->clipboardError.empty()) Log(L"AVISO portapapeles: " + result->clipboardError);
-                Notify(result->clipboardCopied ? L"Captura completada" : L"Captura guardada",
-                       messageText.str(), result->clipboardCopied ? NIIF_INFO : NIIF_WARNING);
-                ShowCaptureNotification(previewMonitor_, result->clipboardCopied);
                 lastCapture_ = std::move(result);
                 lastCaptureSettings_ = activeSettings_;
+                const bool copied = lastCapture_->clipboardCopied;
+                const auto title = copied ? L"Captura guardada y copiada" : L"Captura guardada sin copiar";
+                const auto detail = activeSettings_.openEditor
+                    ? (copied ? L"Puedes editar la imagen y volver a copiarla." : L"Pulsa Copiar en el editor para volver a intentarlo.")
+                    : L"Haz clic para editar la captura.";
+                if (!notice_.Show(hwnd_, previewMonitor_, title, detail, copied ? RGB(54, 201, 124) : RGB(253, 183, 63),
+                                  activeSettings_.openEditor ? 0 : kMenuEditor))
+                    Notify(title, L"Puedes usar «Editar última captura» en el menú de bandeja.", copied ? NIIF_INFO : NIIF_WARNING);
                 if (activeSettings_.openEditor) OpenLastEditor();
             } else {
                 Log(L"ERROR: " + result->error);
-                Notify(L"No se pudo capturar", result->error, NIIF_ERROR);
+                ShowCaptureError(result->error);
             }
             return 0;
         }
         case WM_DESTROY:
-            KillTimer(hwnd_, kCaptureDelayTimer);
-            ReleasePrintScreenControl();
+            CancelDelay();
+            notice_.Close();
+            KillTimer(hwnd_, kTrayRetryTimer);
+            RemoveTrayIcon();
+            keyboardHook_.Stop();
             UnregisterHotKey(hwnd_, kHotkeyPrintScreen);
             UnregisterHotKey(hwnd_, kHotkeyFallback);
             PostQuitMessage(0);
@@ -1700,22 +1658,44 @@ private:
         return DefWindowProcW(hwnd_, message, wParam, lParam);
     }
 
-    void StartCapture() {
+    void ShowCaptureError(const std::wstring& error) {
+        if (!notice_.Show(hwnd_, previewMonitor_, L"No se pudo capturar", error, RGB(242, 103, 93)))
+            Notify(L"No se pudo capturar", error, NIIF_ERROR);
+    }
+
+    bool TakeDelay(UINT_PTR id) {
+        // KillTimer does not discard WM_TIMER already in the queue.
+        if (!delayTimer_ || id != delayTimer_) return false;
+        KillTimer(hwnd_, delayTimer_);
+        delayTimer_ = 0;
+        notice_.Close();
+        return true;
+    }
+
+    void CancelDelay() {
+        if (TakeDelay(delayTimer_)) captureActive_ = false;
+    }
+
+    void StartCapture(CaptureMode mode = CaptureMode::Region) {
         if (captureActive_.exchange(true)) {
             Notify(L"Captura en curso", L"Espera a que termine la captura anterior.", NIIF_INFO);
             return;
         }
+        notice_.Close();
+        captureMode_ = mode;
         activeSettings_ = settings_;
         if (activeSettings_.delaySeconds) {
-            delayPending_ = true;
-            if (!SetTimer(hwnd_, kCaptureDelayTimer, activeSettings_.delaySeconds * 1000, nullptr)) {
-                delayPending_ = false;
+            if (nextDelayTimer_ < kFirstDelayTimer) nextDelayTimer_ = kFirstDelayTimer;
+            const UINT_PTR id = nextDelayTimer_++;
+            if (!SetTimer(hwnd_, id, activeSettings_.delaySeconds * 1000, nullptr)) {
                 captureActive_ = false;
-                Notify(L"Error de retardo", L"No se pudo programar la captura.", NIIF_ERROR);
+                ShowCaptureError(L"No se pudo programar la captura.");
                 return;
             }
-            Notify(L"Captura programada", L"Se capturará en " + std::to_wstring(activeSettings_.delaySeconds) +
-                   L" segundos. Puedes cancelarla desde el icono de bandeja.", NIIF_INFO);
+            delayTimer_ = id;
+            if (!notice_.Show(hwnd_, MonitorUnderCursor(), L"Captura programada", L"Haz clic para cancelar.",
+                              RGB(89, 169, 255), kMenuCancelDelay, activeSettings_.delaySeconds))
+                Notify(L"Captura programada", L"Puedes cancelarla desde el icono de bandeja.", NIIF_INFO);
             return;
         }
         StartCaptureNow();
@@ -1729,7 +1709,8 @@ private:
         }
         capture_editor::Image image{lastCapture_->pixelWidth, lastCapture_->pixelHeight,
                                    lastCapture_->pixelStride, lastCapture_->sdrPixels};
-        editorWindow_ = capture_editor::Editor::Open(std::move(image), lastCaptureSettings_, lastCapture_->sdrPath);
+        editorWindow_ = capture_editor::Editor::Open(std::move(image), lastCaptureSettings_, lastCapture_->sdrPath,
+                                                    lastCapture_->clipboardSequence);
     }
 
     void StartCaptureNow() {
@@ -1756,6 +1737,8 @@ private:
     }
 
     void AddTrayIcon() {
+        KillTimer(hwnd_, kTrayRetryTimer);
+        trayRetryPending_ = false;
         tray_ = {};
         tray_.cbSize = sizeof(tray_);
         tray_.hWnd = hwnd_;
@@ -1764,13 +1747,23 @@ private:
         tray_.uCallbackMessage = kTrayMessage;
         tray_.hIcon = HasPrintScreenControl() ? appIcon_ : warningIcon_;
         wcsncpy_s(tray_.szTip, TrayTooltip().c_str(), _TRUNCATE);
-        Shell_NotifyIconW(NIM_ADD, &tray_);
+        if (!trayApi_(NIM_ADD, &tray_) && !trayApi_(NIM_MODIFY, &tray_)) {
+            RetryTrayIcon();
+            return;
+        }
+        trayRetryMs_ = 1000;
         tray_.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &tray_);
+        trayApi_(NIM_SETVERSION, &tray_);
+    }
+
+    void RetryTrayIcon() {
+        if (trayRetryPending_ || !hwnd_) return;
+        trayRetryPending_ = SetTimer(hwnd_, kTrayRetryTimer, trayRetryMs_, nullptr) != 0;
+        trayRetryMs_ = std::min(30000u, trayRetryMs_ * 2);
     }
 
     void RemoveTrayIcon() {
-        Shell_NotifyIconW(NIM_DELETE, &tray_);
+        trayApi_(NIM_DELETE, &tray_);
     }
 
     void Notify(const std::wstring& title, const std::wstring& text, DWORD flags) {
@@ -1778,11 +1771,11 @@ private:
         wcsncpy_s(tray_.szInfoTitle, title.c_str(), _TRUNCATE);
         wcsncpy_s(tray_.szInfo, text.c_str(), _TRUNCATE);
         tray_.dwInfoFlags = flags | NIIF_NOSOUND;
-        Shell_NotifyIconW(NIM_MODIFY, &tray_);
+        if (!trayApi_(NIM_MODIFY, &tray_)) RetryTrayIcon();
     }
 
     bool HasPrintScreenControl() const noexcept {
-        return keyboardHook_ != nullptr;
+        return keyboardHook_.Installed();
     }
 
     std::wstring PrintScreenStatusText() const {
@@ -1802,36 +1795,19 @@ private:
         tray_.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         tray_.hIcon = HasPrintScreenControl() ? appIcon_ : warningIcon_;
         wcsncpy_s(tray_.szTip, TrayTooltip().c_str(), _TRUNCATE);
-        Shell_NotifyIconW(NIM_MODIFY, &tray_);
-    }
-
-    void ReleasePrintScreenControl() noexcept {
-        if (keyboardHook_) {
-            UnhookWindowsHookEx(keyboardHook_);
-            keyboardHook_ = nullptr;
-        }
-        if (hookOwner_ == this) hookOwner_ = nullptr;
-        printScreenKeyDown_ = false;
+        if (!trayApi_(NIM_MODIFY, &tray_)) RetryTrayIcon();
     }
 
     bool RecoverPrintScreenControl(bool showResult) {
-        ReleasePrintScreenControl();
-        if (printScreenRegistered_) {
-            UnregisterHotKey(hwnd_, kHotkeyPrintScreen);
-            printScreenRegistered_ = false;
-        }
-
-        hookOwner_ = this;
-        keyboardHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, instance_, 0);
-        if (!keyboardHook_) {
-            hookOwner_ = nullptr;
-            Log(L"ERROR instalando hook de Impr Pant: " + HResultText(HRESULT_FROM_WIN32(GetLastError())));
+        // Keep the reservation active throughout a hook renewal.
+        if (!printScreenRegistered_)
+            printScreenRegistered_ = RegisterHotKey(hwnd_, kHotkeyPrintScreen, MOD_NOREPEAT, VK_SNAPSHOT) != FALSE;
+        const DWORD error = keyboardHook_.Install(instance_, hwnd_);
+        if (error != ERROR_SUCCESS) {
+            Log(L"ERROR instalando hook de Impr Pant: " + HResultText(HRESULT_FROM_WIN32(error)));
         } else {
             Log(L"Hook nativo de Impr Pant instalado");
         }
-
-        // This reservation keeps capture working if Windows silently removes the hook.
-        printScreenRegistered_ = RegisterHotKey(hwnd_, kHotkeyPrintScreen, MOD_NOREPEAT, VK_SNAPSHOT) != FALSE;
         UpdateTrayStatus();
         UpdateSettingsControls(settingsWindow_);
 
@@ -1849,38 +1825,6 @@ private:
         return HasPrintScreenControl();
     }
 
-    static bool HasPrintScreenModifiers() noexcept {
-        return (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
-               (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
-               (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
-               (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
-               (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
-    }
-
-    static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
-        App* self = hookOwner_;
-        if (code == HC_ACTION && self) {
-            const auto* event = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-            const bool keyDown = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
-            const bool keyUp = wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
-            if (gActiveRegionWindow && IsWindow(gActiveRegionWindow) &&
-                (event->vkCode == VK_ESCAPE || event->vkCode == VK_RETURN)) {
-                if (keyDown) PostMessageW(gActiveRegionWindow, WM_KEYDOWN, event->vkCode, 0);
-                return 1;
-            }
-            if (event->vkCode == VK_SNAPSHOT) {
-                if (keyDown && !HasPrintScreenModifiers()) {
-                    if (!self->printScreenKeyDown_.exchange(true)) {
-                        PostMessageW(self->hwnd_, kHookCaptureRequested, 0, 0);
-                    }
-                    return 1;
-                }
-                if (keyUp && self->printScreenKeyDown_.exchange(false)) return 1;
-            }
-        }
-        return CallNextHookEx(nullptr, code, wParam, lParam);
-    }
-
     void ShowTrayMenu() {
         POINT point{};
         GetCursorPos(&point);
@@ -1890,16 +1834,16 @@ private:
         AppendMenuW(menu, MF_STRING, kMenuMonitor, L"Capturar pantalla");
         AppendMenuW(menu, MF_STRING, kMenuDesktop, L"Capturar escritorio completo");
         HMENU delays = CreatePopupMenu();
-        for (UINT seconds : {0u, 3u, 5u, 10u}) {
+        for (UINT seconds : kDelayOptions) {
             const std::wstring label = seconds ? std::to_wstring(seconds) + L" segundos" : L"Sin retardo";
             AppendMenuW(delays, MF_STRING | (settings_.delaySeconds == seconds ? MF_CHECKED : 0),
                         kMenuDelayBase + seconds, label.c_str());
         }
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(delays), L"Retardo");
-        if (delayPending_) AppendMenuW(menu, MF_STRING, kMenuCancelDelay, L"Cancelar captura programada");
+        if (delayTimer_) AppendMenuW(menu, MF_STRING, kMenuCancelDelay, L"Cancelar captura programada");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | (settings_.openEditor ? MF_CHECKED : 0), kMenuAutoEditor, L"Abrir editor después de capturar");
-        AppendMenuW(menu, MF_STRING | (lastCapture_ ? 0 : MF_GRAYED), kMenuEditor, L"Editar última captura…");
+        AppendMenuW(menu, MF_STRING | (lastCapture_ ? 0 : MF_GRAYED), kMenuEditor, L"Editar última captura (original)…");
         AppendMenuW(menu, MF_STRING, kMenuOpenFolder, L"Abrir carpeta de capturas");
         AppendMenuW(menu, MF_STRING, kMenuSettings, L"Configuración…");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1911,6 +1855,7 @@ private:
         AppendMenuW(menu, MF_STRING, kMenuExit, L"Salir");
         SetForegroundWindow(hwnd_);
         TrackPopupMenu(menu, TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd_, nullptr);
+        PostMessageW(hwnd_, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
 
@@ -1929,7 +1874,7 @@ private:
             wc.hIcon = appIcon_;
             wc.hIconSm = appIcon_;
             wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
             wc.lpszClassName = L"NativeHDRShot.SettingsWindow";
             classRegistered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
         }
@@ -1938,7 +1883,7 @@ private:
             return;
         }
 
-        RECT desired{0, 0, 555, 425};
+        RECT desired{0, 0, 555, 454};
         AdjustWindowRectEx(&desired, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE,
                            WS_EX_DLGMODALFRAME);
         const int width = desired.right - desired.left;
@@ -1953,7 +1898,7 @@ private:
             nullptr, nullptr, instance_, this);
         if (settingsWindow_) {
             const UINT dpi = GetDpiForWindow(settingsWindow_);
-            RECT scaled{0, 0, MulDiv(555, dpi, 96), MulDiv(425, dpi, 96)};
+            RECT scaled{0, 0, MulDiv(555, dpi, 96), MulDiv(454, dpi, 96)};
             AdjustWindowRectExForDpi(&scaled, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE,
                                     WS_EX_DLGMODALFRAME, dpi);
             const int scaledWidth = scaled.right - scaled.left;
@@ -1964,6 +1909,7 @@ private:
                 scaledWidth, scaledHeight, SWP_NOZORDER | SWP_NOACTIVATE);
             ShowWindow(settingsWindow_, SW_SHOW);
             SetForegroundWindow(settingsWindow_);
+            SetFocus(GetDlgItem(settingsWindow_, kSettingsPreset));
         } else {
             Log(L"ERROR creando ventana de configuración: " + HResultText(HRESULT_FROM_WIN32(GetLastError())));
         }
@@ -1974,23 +1920,27 @@ private:
     HWND settingsWindow_ = nullptr;
     HICON appIcon_ = nullptr;
     HICON warningIcon_ = nullptr;
-    HHOOK keyboardHook_ = nullptr;
+    print_screen::KeyboardHook keyboardHook_{gActiveRegionWindow, kHookCaptureRequested, kHookSelectorKey};
     NOTIFYICONDATAW tray_{};
+    decltype(&Shell_NotifyIconW) trayApi_ = Shell_NotifyIconW;
+    decltype(&SaveSettings) saveSettings_ = SaveSettings;
     UINT taskbarCreated_ = 0;
     HMONITOR previewMonitor_ = nullptr;
     bool printScreenRegistered_ = false;
     bool fallbackRegistered_ = false;
-    CaptureSettings settings_ = LoadSettings();
+    CaptureSettings settings_;
     CaptureSettings activeSettings_ = settings_;
     CaptureSettings lastCaptureSettings_ = settings_;
     CaptureMode captureMode_ = CaptureMode::Region;
-    bool delayPending_ = false;
+    CaptureNotice notice_;
+    UINT_PTR delayTimer_ = 0;
+    UINT_PTR nextDelayTimer_ = kFirstDelayTimer;
+    bool trayRetryPending_ = false;
+    UINT trayRetryMs_ = 1000;
     std::thread captureWorker_;
     std::unique_ptr<CaptureResult> lastCapture_;
     HWND editorWindow_ = nullptr;
     std::atomic<bool> captureActive_{false};
-    std::atomic<bool> printScreenKeyDown_{false};
-    inline static App* hookOwner_ = nullptr;
 };
 
 bool HasArgument(PCWSTR wanted) {

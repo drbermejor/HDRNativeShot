@@ -179,6 +179,8 @@ void EditorTests() {
     Gdiplus::GdiplusShutdown(token);
 }
 
+#include "editor_tests.h"
+
 void ClipboardTests() {
     // Windows isolates each station's clipboard. Never touch the interactive station.
     HWINSTA station = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
@@ -273,6 +275,7 @@ void ClipboardTests() {
     DeleteDC(dc);
     DestroyWindow(editor);
     std::wcout << L"Editor test render: " << renderPath.c_str() << L'\n';
+    EditorClipboardTests();
     // Process exit releases the private station and desktop handles.
 }
 

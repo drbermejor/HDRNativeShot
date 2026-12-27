@@ -1,5 +1,6 @@
 // Compile the real application pipeline into a separate, non-elevated test host.
 // wWinMain is not invoked, so no hotkeys, resident instance or settings are changed.
+#define NATIVEHDRSHOT_TESTS
 #include "../src/main.cpp"
 #include <iostream>
 
@@ -7,14 +8,20 @@ void RequireCapture(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+#include "print_screen_tests.h"
+#include "resident_tests.h"
+
 void CaptureSmokeTests() {
     const auto monitor = MonitorUnderCursor();
     CaptureSettings settings;
+    const auto start = CaptureTimings::Clock::now();
     auto desktop = CaptureVirtualDesktop(settings, monitor);
+    const auto ms = CaptureTimings::Milliseconds(start, CaptureTimings::Clock::now());
     if (!desktop.ok) throw winrt::hresult_error(E_FAIL, desktop.error);
     RequireCapture(desktop.pixelWidth && desktop.pixelHeight && !desktop.sdrPixels.empty(), "virtual desktop pixels");
     RequireCapture(desktop.pixelStride == desktop.pixelWidth * 4, "virtual desktop row pitch");
-    std::cout << "Desktop capture: " << desktop.pixelWidth << 'x' << desktop.pixelHeight << '\n';
+    std::cout << "Desktop capture: " << desktop.pixelWidth << 'x' << desktop.pixelHeight
+              << ", " << ms << " ms\n";
 
     HWND window = CreateWindowExW(0, L"STATIC", L"NativeHDRShot capture test", WS_OVERLAPPEDWINDOW,
                                   50, 50, 320, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -36,6 +43,8 @@ void SelectorTests() {
     RequireCapture(station && SetProcessWindowStation(station), "private test station");
     HDESK desktop = CreateDesktopW(L"CaptureTests", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
     RequireCapture(desktop && SetThreadDesktop(desktop), "private test desktop");
+    PrintScreenTests();
+    AppTests::Run();
     WNDCLASSW wc{};
     wc.lpfnWndProc = RegionSelectorProc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -49,6 +58,13 @@ void SelectorTests() {
     };
     RegionSelectorState region;
     HWND window = makeWindow(region);
+    SendMessageW(window, WM_KEYDOWN, VK_SPACE, 0);
+    RequireCapture(region.toolbarHidden, "toolbar can be hidden before a drag");
+    SendMessageW(window, WM_KEYDOWN, VK_SPACE, 0);
+    RequireCapture(!region.toolbarHidden, "show toolbar again");
+    RequireCapture(!IsSelectableStyle(WS_EX_TRANSPARENT | WS_EX_LAYERED) &&
+                   !IsSelectableStyle(WS_EX_TOOLWINDOW) && IsSelectableStyle(WS_EX_LAYERED) &&
+                   IsSelectableStyle(WS_EX_TRANSPARENT), "window overlay styles");
     SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(120, 100));
     SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(30, 25));
     SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(30, 25));
@@ -63,6 +79,12 @@ void SelectorTests() {
     RequireCapture(!click.accepted && IsWindow(window), "small click stays open");
     SendMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
     RequireCapture(click.done && !click.accepted && !IsWindow(window), "escape cancels");
+
+    RegionSelectorState switched;
+    window = makeWindow(switched);
+    SendMessageW(window, kSwitchAway, 0, 0);
+    RequireCapture(switched.done && switched.switchedAway && !switched.accepted && !IsWindow(window),
+                   "Alt+Tab cancels without taking back foreground");
 
     RegionSelectorState full;
     window = makeWindow(full);
@@ -83,6 +105,22 @@ void SelectorTests() {
     SendMessageW(window, WM_COMMAND, 501, 0);
     SendMessageW(window, WM_LBUTTONDOWN, 0, MAKELPARAM(600, 500));
     RequireCapture(!outside.accepted && IsWindow(window), "window mode ignores empty desktop");
+    DestroyWindow(window);
+    RegionSelectorState painted;
+    CaptureResult frame;
+    frame.pixelWidth = 800;
+    frame.pixelHeight = 600;
+    frame.pixelStride = 800 * 4;
+    frame.sdrPixels.resize(800 * 600 * 4, 230);
+    painted.preview = &frame;
+    window = makeWindow(painted);
+    SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(690, 480));
+    for (auto point : {MAKELPARAM(30, 80), MAKELPARAM(799, 599), MAKELPARAM(500, 300)}) {
+        SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, point);
+        SendMessageW(window, WM_PAINT, 0, 0);
+        RequireCapture(painted.surface.bits && std::memcmp(painted.surface.bits, frame.sdrPixels.data(),
+                       frame.sdrPixels.size()) == 0, "selection marks leave no traces in the cached frame");
+    }
     DestroyWindow(window);
     std::cout << "PASS: selector modes, hit testing, reverse drag, accidental clicks and cancel\n";
 }
