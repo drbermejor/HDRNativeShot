@@ -7,9 +7,9 @@
 namespace image_output {
 
 // Read the mapped RGBA16F rows in place, including their original padding.
-// Return the peak relative to SDR white for diagnostics.
+// Return the peak relative to SDR white for diagnostics in all three modes.
 inline float ConvertScRgbToBgra(std::span<const BYTE> mapped, UINT rowPitch, RECT crop,
-                               float white, std::vector<BYTE>& bgra) {
+                               float white, ToneProfile profile, std::vector<BYTE>& bgra) {
     constexpr UINT pixelBytes = 8;
     if (!rowPitch || !std::isfinite(white) || white <= 0 ||
         crop.left < 0 || crop.top < 0 || crop.right <= crop.left || crop.bottom <= crop.top ||
@@ -51,12 +51,16 @@ inline float ConvertScRgbToBgra(std::span<const BYTE> mapped, UINT rowPitch, REC
         if (std::isfinite(value)) peak = std::max(peak, value);
     };
 
-    for (UINT y = 0; y < height; ++y) {
-        const auto* source = row(y);
-        for (UINT x = 0; x < width; ++x, source += pixelBytes) measure(read(source));
+    // Only the original adaptive curve needs a peak pass before encoding.
+    if (profile == ToneProfile::Adaptive) {
+        for (UINT y = 0; y < height; ++y) {
+            const auto* source = row(y);
+            for (UINT x = 0; x < width; ++x, source += pixelBytes) measure(read(source));
+        }
     }
-    const bool adaptive = peak / white > 1.01f;
-    const float knee = 0.20f;
+    const bool adaptive = profile == ToneProfile::Adaptive && peak / white > 1.01f;
+    const bool game = profile == ToneProfile::Game;
+    const float knee = game ? 0.80f : 0.20f;
     const float range = 1.0f - knee;
     const float denominator = adaptive
         ? 1.0f - std::exp(-(std::clamp(peak / white, 1.01f, 16.0f) - knee) / range)
@@ -66,15 +70,20 @@ inline float ConvertScRgbToBgra(std::span<const BYTE> mapped, UINT rowPitch, REC
         const auto* source = row(y);
         for (UINT x = 0; x < width; ++x, source += pixelBytes, out += 4) {
             const auto p = read(source);
+            if (profile != ToneProfile::Adaptive) measure(p);
             out[3] = 255;
-            if (adaptive) {
+            if (adaptive || game) {
                 const float r = linear[p.r] / white;
                 const float g = linear[p.g] / white;
                 const float b = linear[p.b] / white;
-                const float level = luminance(r, g, b);
+                const float level = game ? std::max(r, std::max(g, b)) : luminance(r, g, b);
                 if (level > knee && std::isfinite(level)) {
+                    // The game curve joins the identity with slope 1, approaches 1
+                    // and scales RGB together so even the strongest channel fits.
                     const float excess = level - knee;
-                    const float mappedLevel = knee + range * (1.0f - std::exp(-excess / range)) / denominator;
+                    const float mappedLevel = game
+                        ? knee + range * excess / (range + excess)
+                        : knee + range * (1.0f - std::exp(-excess / range)) / denominator;
                     const float scale = mappedLevel / level;
                     out[0] = LinearToSrgbByte(b * scale);
                     out[1] = LinearToSrgbByte(g * scale);

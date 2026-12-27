@@ -22,6 +22,7 @@ using Microsoft::WRL::ComPtr;
 using winrt::check_hresult;
 
 enum class OutputFormat : DWORD { Png = 0, Jpeg = 1 };
+enum class ToneProfile : DWORD { Adaptive = 0, Desktop = 1, Game = 2 };
 
 struct CaptureSettings {
     OutputFormat format = OutputFormat::Png;
@@ -30,6 +31,7 @@ struct CaptureSettings {
     UINT maxDimension = 0; // Longest edge; zero preserves the original resolution.
     bool openEditor = true;
     UINT delaySeconds = 0;
+    ToneProfile toneProfile = ToneProfile::Adaptive;
 };
 
 inline constexpr UINT kSizeLimits[] = {0, 1280, 1920, 2560, 3840};

@@ -1,4 +1,6 @@
 #include "../src/capture_editor.h"
+#include "../src/tone_mapping.h"
+#include "tone_preview.h"
 #include <iostream>
 #include <fstream>
 #include <future>
@@ -62,6 +64,81 @@ void HalfTests() {
     Require(LinearToSrgbByte(0) == 0 && LinearToSrgbByte(1) == 255, "sRGB endpoints");
     Require(LinearToSrgbByte(0.5f) == 188, "sRGB transfer");
     Require(LinearToSrgbByte(NAN) == 0 && LinearToSrgbByte(INFINITY) == 255, "nonfinite input");
+}
+
+void ToneTests() {
+    Require(CaptureSettings{}.toneProfile == ToneProfile::Adaptive, "default tone profile");
+    std::vector<BYTE> bgra;
+    auto convert = [&](const std::vector<uint16_t>& data, UINT pitch, RECT crop, float white, ToneProfile profile) {
+        return ConvertScRgbToBgra({reinterpret_cast<const BYTE*>(data.data()), data.size() * sizeof(uint16_t)},
+                                  pitch, crop, white, profile, bgra);
+    };
+    const RECT strip{0, 0, 3, 1};
+    struct Probe { uint16_t high; BYTE gray, white; };
+    // Two adjacent FP16 values straddle the original adaptive threshold.
+    for (auto sample : {Probe{0x3c00, 188, 255}, Probe{0x3c0a, 188, 255}, Probe{0x3c0b, 202, 254},
+                        Probe{0x3e00, 189, 235}, Probe{0x4400, 179, 219}}) {
+        const std::vector<uint16_t> data{0x3800, 0x3800, 0x3800, 0, 0x3c00, 0x3c00, 0x3c00, 0,
+                                         sample.high, sample.high, sample.high, 0};
+        for (auto profile : {ToneProfile::Adaptive, ToneProfile::Desktop, ToneProfile::Game}) {
+            const auto peak = convert(data, 24, strip, 1, profile);
+            Require(std::abs(peak - HalfToFloat(sample.high)) < 1e-6f, "normalized peak");
+            const int gray = profile == ToneProfile::Adaptive ? sample.gray : 188;
+            const int white = profile == ToneProfile::Adaptive ? sample.white :
+                              profile == ToneProfile::Desktop ? 255 : 243;
+            for (int c = 0; c < 3; ++c)
+                Require(bgra[c] == gray && bgra[4 + c] == white, "tone profile neutral patches");
+        }
+    }
+
+    // Exercise every half pattern at five SDR whites, including nonfinite inputs.
+    // Padded rows and a nonzero crop prevent accidental tightly packed reads.
+    constexpr UINT pitch = 259 * 8;
+    const RECT crop{1, 1, 257, 257};
+    std::vector<uint16_t> data(257 * pitch / 2, 0x7bff);
+    for (float white : {0.5f, 1.0f, 2.4f, 3.35f, 10.0f}) {
+        for (auto profile : {ToneProfile::Desktop, ToneProfile::Adaptive}) {
+            std::vector<BYTE> reference(256 * 256 * 4, 255);
+            for (UINT i = 0; i < 65536; ++i) {
+                const auto index = (i / 256 + 1) * (pitch / 2) + (i % 256 + 1) * 4;
+                for (UINT c = 0; c < 3; ++c) {
+                    auto bits = static_cast<uint16_t>(i + c * 751);
+                    // Keep the adaptive fixture below the HDR trigger to exercise its SDR lookup.
+                    if (profile == ToneProfile::Adaptive && HalfToFloat(bits) > white) bits = 0x3000;
+                    data[index + c] = bits;
+                    reference[i * 4 + 2 - c] = LinearToSrgbByte(HalfToFloat(bits) / white);
+                }
+            }
+            const auto peak = convert(data, pitch, crop, white, profile);
+            Require(profile != ToneProfile::Adaptive || peak <= 1.01f, "ignore HDR row padding");
+            Require(bgra == reference, "exact SDR, clipping, channel order, alpha and pitch");
+        }
+    }
+
+    // SDR white 2.0. The normalized RGB ratio 4:2:1 must survive highlight compression.
+    const std::vector<uint16_t> highlights{0x4800, 0x4400, 0x4000, 0, 0x7c00, 0xfc00, 0x7e00, 0,
+                                           0x3c00, 0x3c00, 0x3c00, 0};
+    for (auto profile : {ToneProfile::Adaptive, ToneProfile::Desktop, ToneProfile::Game}) {
+        const auto peak = convert(highlights, 24, strip, 2, profile);
+        Require(std::abs(peak - 2.353f) < 1e-5f, "finite luminance peak and monitor white");
+        Require(bgra[4] == 0 && bgra[5] == 0 && bgra[6] == 255, "nonfinite channel handling");
+        if (profile == ToneProfile::Game)
+            Require(bgra[0] == 136 && bgra[1] == 187 && bgra[2] == 254, "game highlight RGB scaling");
+    }
+    std::vector<uint16_t> ramp;
+    for (uint16_t bits = 0; bits <= 0x7bff; ++bits) ramp.insert(ramp.end(), {bits, bits, bits, 0});
+    convert(ramp, 0x7c00 * 8, {0, 0, 0x7c00, 1}, 1, ToneProfile::Game);
+    for (UINT i = 1; i < 0x7c00; ++i) {
+        const int change = bgra[i * 4] - bgra[(i - 1) * 4];
+        Require(change >= 0 && change <= 1, "continuous monotonic game curve");
+    }
+    Require(bgra[0x3a66 * 4] == 231 && bgra[0x3e00 * 4] == 250 && bgra[0x4400 * 4] == 254,
+            "game knee and highlight detail");
+    bool rejected = false;
+    try { convert(highlights, 16, strip, 1, ToneProfile::Game); }
+    catch (const winrt::hresult_invalid_argument&) { rejected = true; }
+    Require(rejected, "tone mapping rejects short rows");
+    std::cout << "PASS: adaptive, desktop and game tone profiles, FP16, SDR whites, crop and row pitch\n";
 }
 
 void DibTests() {
@@ -282,6 +359,11 @@ void ClipboardTests() {
 int wmain(int argc, wchar_t** argv) {
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        if (argc > 1 && std::wstring(argv[1]) == L"--tone-preview") {
+            tone_preview::Write();
+            std::cout << "Created HDRNativeShot-perfiles.png\n";
+            return 0;
+        }
         if (argc > 1 && std::wstring(argv[1]) == L"--clipboard") {
             ClipboardTests();
             std::cout << "PASS: isolated clipboard publication, decoding, fallback, contention and lifetime\n";
@@ -303,6 +385,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto directory = std::filesystem::temp_directory_path() / (L"NativeHDRShot-tests-" + std::to_wstring(GetCurrentProcessId()));
         std::filesystem::create_directories(directory);
         HalfTests();
+        ToneTests();
         DibTests();
         EncodingTests(directory);
         EditorTests();

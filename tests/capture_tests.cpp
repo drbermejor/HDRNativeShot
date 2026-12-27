@@ -14,14 +14,18 @@ void RequireCapture(bool condition, const char* message) {
 void CaptureSmokeTests() {
     const auto monitor = MonitorUnderCursor();
     CaptureSettings settings;
-    const auto start = CaptureTimings::Clock::now();
-    auto desktop = CaptureVirtualDesktop(settings, monitor);
-    const auto ms = CaptureTimings::Milliseconds(start, CaptureTimings::Clock::now());
-    if (!desktop.ok) throw winrt::hresult_error(E_FAIL, desktop.error);
-    RequireCapture(desktop.pixelWidth && desktop.pixelHeight && !desktop.sdrPixels.empty(), "virtual desktop pixels");
-    RequireCapture(desktop.pixelStride == desktop.pixelWidth * 4, "virtual desktop row pitch");
-    std::cout << "Desktop capture: " << desktop.pixelWidth << 'x' << desktop.pixelHeight
-              << ", " << ms << " ms\n";
+    for (auto profile : {ToneProfile::Adaptive, ToneProfile::Desktop, ToneProfile::Game}) {
+        settings.toneProfile = profile;
+        const auto start = CaptureTimings::Clock::now();
+        auto desktop = CaptureVirtualDesktop(settings, monitor);
+        const auto ms = CaptureTimings::Milliseconds(start, CaptureTimings::Clock::now());
+        if (!desktop.ok) throw winrt::hresult_error(E_FAIL, desktop.error);
+        RequireCapture(desktop.pixelWidth && desktop.pixelHeight && !desktop.sdrPixels.empty(), "virtual desktop pixels");
+        RequireCapture(desktop.pixelStride == desktop.pixelWidth * 4, "virtual desktop row pitch");
+        std::cout << "Desktop capture: " << desktop.pixelWidth << 'x' << desktop.pixelHeight
+                  << ", tone profile " << static_cast<int>(profile) << ", " << ms << " ms\n";
+    }
+    settings.toneProfile = ToneProfile::Adaptive;
 
     HWND window = CreateWindowExW(0, L"STATIC", L"NativeHDRShot capture test", WS_OVERLAPPEDWINDOW,
                                   50, 50, 320, 240, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);

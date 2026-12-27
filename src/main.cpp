@@ -97,6 +97,8 @@ constexpr UINT kSettingsRecoverPrintScreen = 206;
 constexpr UINT kSettingsPreset = 207;
 constexpr UINT kSettingsSize = 208;
 constexpr UINT kSettingsChroma = 209;
+constexpr UINT kSettingsTone = 210;
+constexpr UINT kSettingsToneInfo = 211;
 constexpr UINT kSettingsDelay = 212;
 constexpr UINT kSettingsEditor = 213;
 constexpr UINT kDelayOptions[] = {0, 3, 5, 10};
@@ -155,6 +157,11 @@ CaptureSettings LoadSettings() noexcept {
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\NativeHDRShot", L"DelaySeconds",
                     RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS &&
         (value == 0 || value == 3 || value == 5 || value == 10)) settings.delaySeconds = value;
+    size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\NativeHDRShot", L"ToneProfile",
+                     RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS &&
+        value <= static_cast<DWORD>(ToneProfile::Game))
+        settings.toneProfile = static_cast<ToneProfile>(value);
     return settings;
 }
 
@@ -181,7 +188,11 @@ void SaveSettings(const CaptureSettings& settings) {
         key, L"OpenEditor", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&editor), sizeof(editor));
     const LSTATUS delayStatus = RegSetValueExW(
         key, L"DelaySeconds", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&delay), sizeof(delay));
+    const DWORD tone = static_cast<DWORD>(settings.toneProfile);
+    const LSTATUS toneStatus = RegSetValueExW(
+        key, L"ToneProfile", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&tone), sizeof(tone));
     RegCloseKey(key);
+    check_hresult(HRESULT_FROM_WIN32(toneStatus));
     check_hresult(HRESULT_FROM_WIN32(editorStatus));
     check_hresult(HRESULT_FROM_WIN32(delayStatus));
     check_hresult(HRESULT_FROM_WIN32(chromaStatus));
@@ -452,7 +463,7 @@ CaptureResult CaptureMonitor(HMONITOR monitor, const CaptureSettings& settings,
         std::vector<BYTE> sdrPixels;
         result.peakLinear = ConvertScRgbToBgra(
             {static_cast<const BYTE*>(mapped.pData), static_cast<size_t>(mapped.RowPitch) * captured.height},
-            mapped.RowPitch, crop, result.sdrWhiteMultiplier, sdrPixels);
+            mapped.RowPitch, crop, result.sdrWhiteMultiplier, settings.toneProfile, sdrPixels);
         result.timings = {CaptureTimings::Milliseconds(started, acquired),
                           CaptureTimings::Milliseconds(acquired, readable),
                           CaptureTimings::Milliseconds(readable, CaptureTimings::Clock::now())};
@@ -1311,6 +1322,9 @@ private:
         const auto sizeIndex = SendMessageW(GetDlgItem(window, kSettingsSize), CB_GETCURSEL, 0, 0);
         if (sizeIndex >= 0 && sizeIndex < static_cast<LRESULT>(std::size(kSizeLimits)))
             settings.maxDimension = kSizeLimits[sizeIndex];
+        const auto tone = SendDlgItemMessageW(window, kSettingsTone, CB_GETCURSEL, 0, 0);
+        if (tone >= 0 && tone <= static_cast<LRESULT>(ToneProfile::Game))
+            settings.toneProfile = static_cast<ToneProfile>(tone);
         const auto delay = SendDlgItemMessageW(window, kSettingsDelay, CB_GETCURSEL, 0, 0);
         if (delay >= 0 && delay < static_cast<LRESULT>(std::size(kDelayOptions)))
             settings.delaySeconds = kDelayOptions[delay];
@@ -1342,6 +1356,11 @@ private:
         EnableWindow(GetDlgItem(window, kSettingsChroma), jpeg);
         const auto controls = ReadQualityControls(window);
         SendMessageW(GetDlgItem(window, kSettingsPreset), CB_SETCURSEL, MatchingPreset(controls), 0);
+        SetDlgItemTextW(window, kSettingsToneInfo, controls.toneProfile == ToneProfile::Game
+            ? L"Curva fija que conserva detalle en los reflejos de los juegos."
+            : controls.toneProfile == ToneProfile::Desktop
+                ? L"Mantiene el blanco SDR y recorta las luces que lo superan."
+                : L"Ajusta el brillo según el pico de cada monitor, como en la beta 1.");
         const int quality = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
         std::wstring label = jpeg ? std::to_wstring(quality) + L" %" : L"Sin pérdida";
         SetWindowTextW(value, label.c_str());
@@ -1408,23 +1427,30 @@ private:
                 SendMessageW(size, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
             SetQualityControls(window, self->settings_);
             createControl(L"STATIC", L"El tamaño afecta al archivo y al portapapeles.", 0, 24, 230, 506, 24, 0);
-            createControl(L"STATIC", L"Retardo", 0, 24, 270, 125, 24, 0);
+            createControl(L"STATIC", L"Color HDR", 0, 24, 270, 125, 24, 0);
+            HWND tone = createControl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP,
+                                      165, 266, 365, 200, kSettingsTone);
+            for (PCWSTR name : {L"Adaptativo", L"Escritorio — SDR exacto", L"Juego HDR — luces suaves"})
+                SendMessageW(tone, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+            SendMessageW(tone, CB_SETCURSEL, static_cast<WPARAM>(self->settings_.toneProfile), 0);
+            createControl(L"STATIC", L"", 0, 24, 302, 506, 42, kSettingsToneInfo);
+            createControl(L"STATIC", L"Retardo", 0, 24, 352, 125, 24, 0);
             HWND delay = createControl(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP,
-                                       165, 266, 142, 175, kSettingsDelay);
+                                       165, 348, 142, 175, kSettingsDelay);
             for (PCWSTR name : {L"Sin retardo", L"3 segundos", L"5 segundos", L"10 segundos"})
                 SendMessageW(delay, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
             SetDelayControl(window, self->settings_.delaySeconds);
             createControl(L"BUTTON", L"Abrir editor al capturar", BS_AUTOCHECKBOX | WS_TABSTOP,
-                          326, 264, 205, 30, kSettingsEditor);
+                          326, 346, 205, 30, kSettingsEditor);
             CheckDlgButton(window, kSettingsEditor, self->settings_.openEditor ? BST_CHECKED : BST_UNCHECKED);
-            createControl(L"STATIC", L"Impr Pant", 0, 24, 317, 125, 24, 0);
-            createControl(L"STATIC", L"", SS_LEFT, 165, 317, 365, 24, kSettingsPrintScreenStatus);
+            createControl(L"STATIC", L"Impr Pant", 0, 24, 399, 125, 24, 0);
+            createControl(L"STATIC", L"", SS_LEFT, 165, 399, 365, 24, kSettingsPrintScreenStatus);
             createControl(L"BUTTON", L"Recuperar Impr Pant", BS_PUSHBUTTON | WS_TABSTOP,
-                          165, 346, 365, 32, kSettingsRecoverPrintScreen);
+                          165, 428, 365, 32, kSettingsRecoverPrintScreen);
             createControl(L"BUTTON", L"Guardar", BS_DEFPUSHBUTTON | WS_TABSTOP,
-                          348, 399, 86, 32, kSettingsSave);
+                          348, 481, 86, 32, kSettingsSave);
             createControl(L"BUTTON", L"Cancelar", BS_PUSHBUTTON | WS_TABSTOP,
-                          444, 399, 86, 32, kSettingsCancel);
+                          444, 481, 86, 32, kSettingsCancel);
             UpdateSettingsControls(window);
             return 0;
         }
@@ -1434,7 +1460,7 @@ private:
                 if (index < 3) SetQualityControls(window, QualityPreset(index));
                 UpdateSettingsControls(window);
             } else if ((LOWORD(wParam) == kSettingsFormat || LOWORD(wParam) == kSettingsSize ||
-                        LOWORD(wParam) == kSettingsChroma) && HIWORD(wParam) == CBN_SELCHANGE) {
+                        LOWORD(wParam) == kSettingsChroma || LOWORD(wParam) == kSettingsTone) && HIWORD(wParam) == CBN_SELCHANGE) {
                 UpdateSettingsControls(window);
             } else if (LOWORD(wParam) == kSettingsRecoverPrintScreen) {
                 self->RecoverPrintScreenControl(true);
@@ -1883,7 +1909,7 @@ private:
             return;
         }
 
-        RECT desired{0, 0, 555, 454};
+        RECT desired{0, 0, 555, 536};
         AdjustWindowRectEx(&desired, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE,
                            WS_EX_DLGMODALFRAME);
         const int width = desired.right - desired.left;
@@ -1898,7 +1924,7 @@ private:
             nullptr, nullptr, instance_, this);
         if (settingsWindow_) {
             const UINT dpi = GetDpiForWindow(settingsWindow_);
-            RECT scaled{0, 0, MulDiv(555, dpi, 96), MulDiv(454, dpi, 96)};
+            RECT scaled{0, 0, MulDiv(555, dpi, 96), MulDiv(536, dpi, 96)};
             AdjustWindowRectExForDpi(&scaled, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE,
                                     WS_EX_DLGMODALFRAME, dpi);
             const int scaledWidth = scaled.right - scaled.left;

@@ -86,19 +86,21 @@ struct AppTests {
         };
         app.ShowSettings();
         RequireCapture(app.settingsWindow_ != nullptr, "configuration window");
+        SendDlgItemMessageW(app.settingsWindow_, kSettingsTone, CB_SETCURSEL, 1, 0);
         key(VK_ESCAPE);
-        RequireCapture(!app.settingsWindow_ && !saves,
+        RequireCapture(!app.settingsWindow_ && !saves && app.settings_.toneProfile == ToneProfile::Adaptive,
                        "Escape cancels preference changes");
         app.ShowSettings();
+        SendDlgItemMessageW(app.settingsWindow_, kSettingsTone, CB_SETCURSEL, 2, 0);
         SendDlgItemMessageW(app.settingsWindow_, kSettingsDelay, CB_SETCURSEL, 1, 0);
         CheckDlgButton(app.settingsWindow_, kSettingsEditor, BST_UNCHECKED);
         SendDlgItemMessageW(app.settingsWindow_, kSettingsPreset, CB_SETCURSEL, 0, 0);
         SendMessageW(app.settingsWindow_, WM_COMMAND, MAKEWPARAM(kSettingsPreset, CBN_SELCHANGE), 0);
         key(VK_RETURN);
-        RequireCapture(!app.settingsWindow_ && saves == 1 &&
+        RequireCapture(!app.settingsWindow_ && saves == 1 && app.settings_.toneProfile == ToneProfile::Game &&
                        app.settings_.delaySeconds == 3 && !app.settings_.openEditor && app.settings_.maxDimension == 1920,
-                       "Enter saves without overriding editor or delay");
-        std::cout << "PASS: settings Enter, Escape, delay, editor and quality preset\n";
+                       "Enter saves without overriding color, editor or delay");
+        std::cout << "PASS: settings Enter, Escape, tone profile, delay, editor and quality preset\n";
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
         DestroyWindow(window);
     }
