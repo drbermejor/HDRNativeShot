@@ -8,175 +8,116 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows-11-0078D4.svg)](#requisitos)
 
-Herramienta Win32 nativa para capturar regiones de una pantalla con HDR activo y guardarlas como imágenes SDR con colores y brillo correctos.
+NativeHDRShot captura el escritorio de Windows en HDR y guarda imágenes SDR en PNG o JPEG. Puedes seleccionar una región que cruce varios monitores, una ventana, una pantalla o todo el escritorio. Cada monitor se convierte a sRGB con su propio nivel de blanco SDR.
 
-La versión **0.5.0-beta.1** amplía el flujo a región, ventana, pantalla, escritorio completo, retardo y un editor propio. Consulta [la revisión y las pruebas](docs/REVIEW-0.5.md) antes de sustituir una instalación estable.
+En **0.5.0-beta.2**, `Impr Pant` vuelve a abrir el selector de región tras una captura desde la bandeja. La tecla se gestiona en un hilo independiente. También hay tres modos de color, cuenta atrás visible y vista 1:1 en el editor. Consulta [los cambios, pruebas y límites de la beta](docs/REVIEW-0.5.2.md).
 
-NativeHDRShot utiliza Windows Graphics Capture y Direct3D 11. La captura se realiza internamente en `R16G16B16A16_FLOAT` (scRGB), se normaliza usando el nivel de blanco SDR configurado para el monitor y finalmente se convierte a sRGB. No guarda archivos HDR.
+## Instalación y actualización
 
-## Características
+1. Descarga [NativeHDRShot 0.5.0-beta.2 para Windows x64](https://github.com/drbermejor/HDRNativeShot/releases/download/v0.5.0-beta.2/NativeHDRShot-0.5.0-beta.2.zip) y extrae el ZIP completo. Comprueba que incluye `dist\NativeHDRShot.exe`.
+2. Guarda las ediciones pendientes y sal de la versión anterior. El instalador detiene los procesos de NativeHDRShot que sigan abiertos.
+3. Ejecuta [`install.cmd`](install.cmd) y acepta la solicitud de elevación de Windows. Aparecerá el icono en el área de notificación.
 
-- Captura de región mediante `Impr Pant`.
-- Hook de teclado nativo que intercepta `Impr Pant` antes que Recortes.
-- Reserva paralela del atajo para mantener la captura si Windows retira el hook.
-- Estado de protección visible en el icono y recuperación manual desde Configuración.
-- Atajo alternativo `Ctrl + Mayús + F11`.
-- Selección limpia: cursor en cruz y marco, sin animaciones ni carteles.
-- Fotograma congelado antes de seleccionar: la cruz se muestra en primer plano incluso sobre juegos a pantalla completa.
-- `Enter` captura el escritorio virtual completo y `Esc` cancela.
-- Perfiles Ligera, Equilibrada y Máxima, con resolución y calidad JPEG configurables.
-- Captura de ventana mediante Windows Graphics Capture y selección de pantalla con un clic.
-- Retardo de 3, 5 o 10 segundos, cancelable desde el menú de bandeja.
-- Editor de lápiz, resaltador, flechas, rectángulos, texto, ocultación opaca, recorte y deshacer/rehacer.
-- Copia automática de la captura SDR al portapapeles de Windows.
-- Aviso visual discreto al completar la captura, incluso si Windows silencia las notificaciones de bandeja.
-- Selector continuo a través de todos los monitores, incluso con posiciones y resoluciones diferentes.
-- Conversión HDR→SDR independiente para cada monitor y compatibilidad con escalado DPI.
-- Reinicializa D3D en cada captura para recuperarse de suspensión, cambios de pantalla o reinicios del controlador.
-- Icono residente, registro de diagnóstico e inicio automático con Windows.
-- Sin Electron, servicios en la nube, telemetría ni dependencias externas durante la ejecución.
+El [instalador](install.ps1) da preferencia al ejecutable de [`dist`](dist) frente a una compilación local en `bin`. El binario distribuido está sin firmar. Puedes comparar el resultado de `Get-FileHash .\dist\NativeHDRShot.exe -Algorithm SHA256` con [la suma publicada](dist/SHA256SUMS.txt).
 
-## Instalación rápida
+La instalación copia el programa a `%ProgramFiles%\NativeHDRShot\NativeHDRShot.exe` y registra la tarea `NativeHDRShot` al iniciar sesión. La tarea arranca con permisos elevados y prioridad normal. Para actualizar también la prioridad de una tarea antigua, vuelve a ejecutar `install.cmd`. El instalador conserva tus preferencias y la asignación de Impr Pant en Windows.
 
-1. Descarga el ZIP del repositorio desde `Code → Download ZIP` y extráelo.
-2. Ejecuta [`install.cmd`](install.cmd) y acepta la solicitud de UAC.
-3. NativeHDRShot aparecerá en el área de notificación y quedará configurado para el próximo inicio de sesión.
+## Capturar
 
-La elevación permite interceptar `Impr Pant` y mostrar el selector también sobre ventanas ejecutadas como administrador. El instalador guarda el ejecutable en una ubicación protegida:
+Pulsa **`Impr Pant`** o **`Ctrl + Mayús + F11`**, o haz doble clic en el icono de bandeja. Se congela el escritorio y aparece la cruz. En modo Región, arrastra con el botón izquierdo y suéltalo para guardar. Mientras arrastras, la barra se oculta y se muestra el tamaño en píxeles antes de cualquier reducción.
 
-```text
-%ProgramFiles%\NativeHDRShot\NativeHDRShot.exe
-```
-
-El inicio automático se registra para el usuario actual mediante una tarea programada con el nivel de integridad más alto:
-
-```text
-Tarea programada: NativeHDRShot
-```
-
-UAC solo se solicita al instalar, actualizar o desinstalar. Los siguientes inicios de sesión ejecutan la tarea registrada sin mostrar otra confirmación.
-
-El ejecutable incluido en [`dist`](dist) no está firmado digitalmente. Windows SmartScreen puede mostrar una advertencia la primera vez; revisa el código o compílalo localmente si prefieres no ejecutar el binario distribuido. Al ejecutarlo directamente también solicitará elevación.
-
-La suma SHA-256 del binario se publica en [`dist/SHA256SUMS.txt`](dist/SHA256SUMS.txt).
-
-## Uso
-
-1. Pulsa `Impr Pant` o `Ctrl + Mayús + F11`.
-2. Mueve la cruz libremente entre tus pantallas.
-3. Arrastra el cursor para marcar una región en uno o varios monitores.
-
-NativeHDRShot captura primero cada monitor, aplica a cada uno su conversión SDR y compone un fotograma congelado del escritorio virtual. La selección ya no depende de dibujar una transparencia sobre la aplicación: puedes cruzar los límites entre pantallas y eliges la región sobre la imagen exacta que se va a guardar. Al terminar se devuelve el foco a la ventana anterior.
-
-Durante la selección:
-
-| Acción | Resultado |
+| En el selector | Acción |
 |---|---|
-| Arrastrar con el botón izquierdo | Capturar región |
-| `R`, `V`, `P` o botones del selector | Elegir región, ventana o pantalla |
-| Clic en modo Ventana | Capturar la ventana elegida, sin las ventanas que la cubran |
-| Clic en modo Pantalla | Capturar el monitor elegido |
-| `Enter` | Capturar el escritorio virtual completo |
+| `R` | Elegir Región y arrastrar en una o varias pantallas |
+| `V` | Elegir Ventana y hacer clic en la ventana deseada |
+| `P` | Elegir Pantalla y hacer clic en un monitor |
+| `Espacio` | Ocultar o mostrar la barra para poder iniciar la selección debajo |
+| `Enter` | Guardar el escritorio completo, incluidos todos los monitores |
 | `Esc` o botón derecho | Cancelar |
+| `Alt + Tab` | Cancelar y cambiar de aplicación sin recuperar el foco anterior |
 
-Las imágenes se guardan por mes en:
+**Ventana** obtiene otro fotograma al confirmar la selección, por lo que un vídeo o juego puede avanzar. Región, Pantalla y Escritorio completo usan la imagen congelada. El selector intenta restablecer el foco anterior al terminar.
 
-```text
-%USERPROFILE%\Pictures\NativeHDRShot\AAAA-MM
-```
+Al hacer clic derecho en el icono de bandeja puedes iniciar cualquiera de los cuatro modos para **una sola captura**. **Capturar escritorio completo** guarda directamente. La siguiente pulsación del atajo vuelve a Región.
 
-La imagen SDR queda disponible en el portapapeles para pegarla con `Ctrl + V`: PNG, `CF_DIBV5` sRGB y `CF_DIB` de 24 bits. Windows también proporciona `CF_BITMAP` cuando se solicita. Estos formatos amplían la compatibilidad con clientes web y aplicaciones como Steam; la prueba directa de pegado en Steam está pendiente. El portapapeles conserva los píxeles SDR sin compresión JPEG, incluso si el archivo se guarda en JPEG.
+**Retardo** permite esperar 3, 5 o 10 segundos antes de congelar el escritorio. La elección se conserva incluso tras reiniciar y afecta también a los atajos. Para cancelar una captura pendiente, pulsa sobre la cuenta atrás o elige **Cancelar captura programada** en la bandeja. Para volver a capturar al instante, selecciona **Retardo → Sin retardo**.
 
-El menú de bandeja permite elegir directamente el modo y un **retardo de 0, 3, 5 o 10 segundos**. El retardo se aplica antes de congelar el escritorio, para poder abrir un menú o preparar la escena. Puedes cancelarlo desde ese mismo menú. El modo Ventana adquiere un nuevo fotograma de la ventana después de seleccionarla; los demás modos recortan la imagen congelada.
+Las capturas se guardan en la carpeta Imágenes de Windows, dentro de `NativeHDRShot\AAAA-MM`. Usa **Abrir carpeta de capturas** para encontrarla. El aviso confirma si la imagen se copió para pegarla con `Ctrl + V`.
 
-## Editar una captura
+## Elegir el color y la calidad
 
-El archivo original se guarda y se copia primero. Por defecto se abre después el editor:
+Haz clic derecho en el icono y abre **Configuración**. **Color HDR** controla la conversión a SDR, independientemente del formato y del tamaño.
 
-- Elige Lápiz, Resaltador (rectángulo translúcido), Flecha, Rectángulo, Texto, Ocultar o Recortar.
-- Para texto, escríbelo en el campo superior y pulsa sobre la imagen.
-- **Ocultar** aplica un rectángulo negro opaco a los píxeles de la copia exportada. El archivo original permanece en la carpeta de capturas.
-- `Ctrl + Z` deshace; `Ctrl + Y` rehace. El historial conserva hasta 20 cambios, limitado por memoria.
-- `Ctrl + C` copia el resultado editado. `Ctrl + S` abre **Guardar como**, con PNG o JPEG.
-- Al cerrar con cambios sin guardar, puedes guardarlos, descartarlos o continuar editando.
+| Color HDR | Cuándo elegirlo | Efecto |
+|---|---|---|
+| **Adaptativo** (predeterminado) | Para conservar el aspecto de la beta 1 | Ajusta la compresión al pico de luz de cada monitor. Un reflejo fuera del recorte puede oscurecer los blancos del recorte. |
+| **Escritorio — SDR exacto** | Para texto, interfaces y fondos blancos | Conserva el blanco SDR de referencia y recorta los canales que lo superan. Se pierde detalle en luces HDR intensas. |
+| **Juego HDR — luces suaves** | Para escenas con reflejos o explosiones | Aplica una curva fija a las altas luces. Un destello en otra zona deja intacto el resto de la imagen. El blanco SDR puede quedar algo por debajo del blanco máximo. |
 
-Para capturar y pegar sin abrir el editor, desmarca **Abrir editor después de capturar** en la bandeja. **Editar última captura** permite abrirlo más tarde durante la misma sesión.
+Los tres modos producen imágenes SDR de 8 bits por canal. [Compara una misma escena con los tres perfiles de color](assets/HDRNativeShot-perfiles.png).
 
-## Configuración de calidad
-
-Haz clic derecho en el icono del área de notificación y abre `Configuración…`.
+**Perfil** controla el archivo y la resolución de salida.
 
 | Perfil | Archivo | Resolución |
 |---|---|---|
-| **Ligera — compartir** | JPEG 80, color 4:2:0 | Lado mayor limitado a 1920 px |
+| **Ligera — compartir** | JPEG 80, color 4:2:0 | Lado mayor de hasta 1920 px |
 | **Equilibrada — detalle** | JPEG 92, color 4:4:4 | Original |
-| **Máxima — PNG original** | PNG sin pérdida | Original |
-| **Personalizada** | PNG o JPEG 30–100, color 4:2:0 o 4:4:4 | Original, 1280, 1920, 2560 o 3840 px |
+| **Máxima — PNG original** (predeterminado) | PNG sin pérdida | Original |
+| **Personalizada** | PNG o JPEG 30–100, color 4:2:0 o 4:4:4 | Original o lado mayor de hasta 1280, 1920, 2560 o 3840 px |
 
-La reducción respeta la proporción, no amplía recortes pequeños y se aplica **al archivo y al portapapeles** después de seleccionar la región. PNG original sigue siendo el valor predeterminado. Las preferencias anteriores de formato y calidad se conservan.
+El límite de tamaño se aplica al archivo y al portapapeles después de seleccionar, conservando las proporciones. Los recortes pequeños mantienen su resolución. El portapapeles recibe los píxeles previos a la compresión JPEG en formatos PNG, DIBV5 y DIB de 24 bits. La aplicación de destino puede volver a comprimirlos.
 
-El peso depende del contenido: PNG puede ser más pequeño en gráficos planos o texto; JPEG suele reducir fotografías y escenas de juegos. JPEG al 100 % sigue teniendo pérdida. 4:4:4 conserva más detalle de color, especialmente en letras y bordes; 4:2:0 reduce el peso. La aplicación que recibe el pegado puede volver a comprimir la imagen.
+**Configuración** también reúne el retardo, la apertura del editor y el estado de Impr Pant. Puedes aceptar con `Enter` o cancelar con `Esc`. Si la reserva del atajo recibe la pulsación, NativeHDRShot intenta reinstalar el hook automáticamente. Si otra aplicación sigue quedándose con la tecla, prueba **Renovar control de Impr Pant** o **Recuperar Impr Pant** y consulta la [guía de diagnóstico](docs/TROUBLESHOOTING.md).
 
-Estado del atajo:
+## Editar y compartir
 
-- **Impr Pant protegido:** el icono normal indica que el hook nativo está activo.
-- **Impr Pant sin protección:** el icono de advertencia indica que queda únicamente la reserva del atajo; usa el botón **Recuperar Impr Pant**.
+El editor se abre por defecto después de guardar el original. Para volver directamente al juego, desmarca **Abrir editor al capturar** en Configuración. Podrás hacer clic en el aviso de captura o elegir **Editar última captura (original)…** en la bandeja durante la misma sesión.
 
-La configuración se guarda en `HKCU\Software\NativeHDRShot` y permanece después de reiniciar.
+| En el editor | Acción |
+|---|---|
+| `Ctrl + 0` / `Ctrl + 1` | Ajustar a la ventana / ver a escala 1:1 |
+| Botón central o `Espacio` + arrastre | Desplazar la imagen a escala 1:1 |
+| Rueda / `Mayús` + rueda | Desplazamiento vertical / horizontal a escala 1:1 |
+| `Ctrl + Z` / `Ctrl + Y` | Deshacer / rehacer |
+| `Ctrl + C` | Copiar la edición actual |
+| `Ctrl + S` | Guardar como PNG o JPEG |
 
-## Desinstalación
+Elige **Lápiz**, **Resaltador**, **Flecha**, **Rectángulo**, **Texto**, **Ocultar** o **Recortar** en el desplegable. Para añadir texto, escríbelo arriba y pulsa sobre la imagen. Mientras escribes, `Ctrl + C` copia el texto seleccionado. El botón **Copiar edición** siempre copia la imagen.
 
-Ejecuta [`uninstall.cmd`](uninstall.cmd). El desinstalador:
+### Antes de compartir datos sensibles
 
-- detiene NativeHDRShot;
-- elimina el ejecutable instalado y el acceso directo de Inicio;
-- elimina las preferencias del usuario;
-- conserva todas las capturas de `Imágenes\NativeHDRShot`.
+**Ocultar** cubre la zona con píxeles negros opacos. Al soltar el ratón, intenta actualizar el portapapeles solo si aún contiene la captura original o la última copia de este editor. Si entre tanto has copiado otra cosa, la conserva.
+
+Comprueba el estado al pie del editor. Si indica «Imagen actual sin copiar», pulsa **Copiar edición** antes de pegar. Guardar y recortar dejan intacto el portapapeles. **Deshacer** y **Rehacer** suspenden además la copia automática de nuevas ocultaciones hasta que copies la edición expresamente.
+
+**El original se guarda y se intenta copiar antes de editar.** El archivo original y las entradas anteriores del historial del portapapeles pueden conservar datos sensibles. Para adjuntar una imagen, usa **Guardar como** y comprueba el archivo editado antes de enviarlo.
+
+El procesamiento es local. NativeHDRShot no envía telemetría ni sube capturas a servicios externos. La sincronización de Imágenes y del portapapeles depende de tus ajustes de Windows y otras aplicaciones.
 
 ## Requisitos
 
-- Windows 11 x64.
-- GPU y controlador compatibles con Direct3D 11.
-- Windows Graphics Capture disponible.
+- Windows 11 x64, GPU y controlador compatibles con Direct3D 11 y Windows Graphics Capture.
+- Para compilar, Visual Studio 2022 con **Desarrollo para el escritorio con C++**, MSVC v143 y Windows SDK `10.0.26100.0`.
 
-Para compilar:
+Los escritorios seguros, el contenido protegido y algunos juegos en pantalla completa exclusiva pueden impedir la captura o el acceso al selector. La compatibilidad del pegado depende del destino. Consulta [Solución de problemas](docs/TROUBLESHOOTING.md).
 
-- Visual Studio 2022 con **Desarrollo para el escritorio con C++**;
-- Windows 11 SDK `10.0.26100.0` o compatible;
-- MSVC v143.
+## Compilación y pruebas
 
-## Compilación
-
-Desde PowerShell:
+Puedes compilar y ejecutar las pruebas desde PowerShell en la raíz del proyecto.
 
 ```powershell
 .\build.ps1
+.\test.ps1
 ```
 
-El resultado se genera en `bin\NativeHDRShot.exe`. La configuración Release enlaza estáticamente el runtime de C++, por lo que el ejecutable no necesita instalar el Visual C++ Redistributable.
+El resultado Release x64 queda en `bin\NativeHDRShot.exe`. Para probar esa compilación, sal de la instancia residente y ejecuta el archivo de `bin`. `build.ps1` conserva el ejecutable distribuido en `dist`.
 
-También puedes abrir [`NativeHDRShot.sln`](NativeHDRShot.sln) en Visual Studio y compilar `Release | x64`.
+Las pruebas de portapapeles usan una estación de ventanas aislada. `.\test.ps1 -CaptureSmoke` añade tres capturas del escritorio real, una por cada modo de color, y una de una ventana de prueba. Los cuatro fotogramas permanecen en memoria. Consulta [Arquitectura](docs/ARCHITECTURE.md) para seguir el flujo de captura y conversión.
 
-Pruebas automatizadas: `./test.ps1`. Para incluir capturas reales del escritorio y de una ventana de prueba: `./test.ps1 -CaptureSmoke`. Las pruebas normales usan un portapapeles aislado del usuario. Las capturas de humo permanecen en memoria y no se publican ni se guardan.
+## Desinstalación
 
-## Estructura
-
-```text
-assets/             Iconos PNG e ICO
-dist/               Ejecutable Release redistribuible
-docs/               Arquitectura y solución de problemas
-src/                Código C++ y recursos
-NativeHDRShot.sln    Solución de Visual Studio
-install.*            Instalador por usuario
-uninstall.*          Desinstalador por usuario
-```
-
-Consulta [Arquitectura](docs/ARCHITECTURE.md) para conocer el flujo HDR → SDR y [Solución de problemas](docs/TROUBLESHOOTING.md) si un atajo o una captura falla.
-
-## Privacidad
-
-Todo el procesamiento se realiza localmente. NativeHDRShot no usa red, no envía telemetría y no analiza el contenido de las capturas. El registro solo contiene fechas, rutas de salida, estado del atajo y valores técnicos de luminancia.
+Guarda los cambios del editor y ejecuta [`uninstall.cmd`](uninstall.cmd) desde la carpeta extraída. Si ya no la tienes, vuelve a extraer el paquete. El desinstalador detiene el programa y elimina la tarea, los archivos de instalación, las preferencias y los registros de diagnóstico. Conserva las capturas en Imágenes.
 
 ## Licencia
 
-Este proyecto se distribuye bajo [GNU General Public License v3.0](LICENSE).
+[GNU General Public License v3.0](LICENSE).

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0-beta.2 - 2026-12-27
+
+- Hilo dedicado para Impr Pant y renovación del hook al detectar una captura por la reserva. El instalador configura la tarea con prioridad normal.
+- Recuperación del icono al recrearse la barra de tareas y reintentos si Explorer aún no está listo.
+- Los modos de bandeja se aplican una sola vez. Los atajos y el doble clic vuelven a Región. Cuenta atrás con cancelación por clic y protección frente a temporizadores antiguos.
+- Tres perfiles independientes del formato de salida. Adaptativo conserva la curva de la beta 1. Escritorio respeta el blanco SDR. Juego HDR comprime las luces con una curva fija.
+- Lectura de filas FP16 sin copia intermedia, tablas para conversión a sRGB y diagnóstico de tiempos por monitor.
+- Selector con repintado parcial, dimensiones del recorte, barra ocultable con Espacio, cancelación con Alt+Tab y filtrado de superposiciones transparentes por capas.
+- Aviso único con acceso al editor cuando está desactivada la apertura automática. Configuración reúne color, calidad, editor y retardo. Enter y Esc guardan o cancelan.
+- Controles comunes v6. El editor incorpora icono, vista 1:1, desplazamiento y estado de la imagen copiada. Ocultar actualiza el portapapeles si sigue perteneciendo a la misma captura. Se conserva el original.
+- [Pruebas, comparación de los perfiles y límites de la beta](docs/REVIEW-0.5.2.md).
+
 ## 0.5.0-beta.1 - 2026-09-20
 
 - Perfiles Ligera, Equilibrada y Máxima; tamaño máximo proporcional de 1280 a 3840 px u original.
